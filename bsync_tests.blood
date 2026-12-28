@@ -1,0 +1,1150 @@
+namespace bsync.tests
+
+layer NoDns: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let _ = host
+        []
+    }
+}
+
+fn mem_with_failures(count: u64) -> bsync.MemStore {
+    bsync.MemStore { files: Map.new(), meta: Map.new(), fail_puts_remaining: count, read_only: false }
+}
+
+fn mem_put_text(mut m: bsync.MemStore, key: str, text: str) {
+    m.files.insert(key.clone(), std.bytes.of_str(text))
+}
+
+// ── 1. Core planner, backoff & retry tests ──
+
+test "backoff_ms doubles and caps at MAX_BACKOFF_MS" {
+    assert bsync.backoff_ms(0u64, 0u64) == 0u64
+    assert bsync.backoff_ms(100u64, 0u64) == 100u64
+    assert bsync.backoff_ms(100u64, 1u64) == 200u64
+    assert bsync.backoff_ms(100u64, 2u64) == 400u64
+    assert bsync.backoff_ms(100u64, 8u64) == bsync.MAX_BACKOFF_MS
+}
+
+test "sync_once transfers, retries transient put errors, and is idempotent" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, NoDns, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let src_m = bsync.MemStore.new()
+        mem_put_text(mut src_m, "a.txt", "alpha")
+        mem_put_text(mut src_m, "dir/b.txt", "bravo")
+
+        let dst_m = mem_with_failures(2u64)
+        mem_put_text(mut dst_m, "stale.txt", "old")
+
+        let src = bsync.Store.Mem(src_m)
+        let dst = bsync.Store.Mem(dst_m)
+
+        let (dry_ops, dry_rep) = bsync.sync_once(
+            src,
+            mut dst,
+            bsync.PlanOptions { delete_extraneous: true },
+            bsync.ApplyOptions { dry_run: true, max_retries: 3u64, concurrency: 4u64, base_backoff_ms: 0u64 },
+        )?
+        assert dry_ops.len() == 3u64
+        assert dry_rep.put == 2u64
+        assert dry_rep.deleted == 1u64
+        assert bsync.Store.list(dst)?.len() == 1u64
+
+        let (_, rep1) = bsync.sync_once(
+            src,
+            mut dst,
+            bsync.PlanOptions { delete_extraneous: true },
+            bsync.ApplyOptions { dry_run: false, max_retries: 3u64, concurrency: 4u64, base_backoff_ms: 0u64 },
+        )?
+        assert rep1.put == 2u64
+        assert rep1.deleted == 1u64
+        assert rep1.bytes == 10u64
+
+        let (ops2, rep2) = bsync.sync_once(
+            src,
+            mut dst,
+            bsync.PlanOptions { delete_extraneous: true },
+            bsync.ApplyOptions { dry_run: false, max_retries: 3u64, concurrency: 4u64, base_backoff_ms: 0u64 },
+        )?
+        assert ops2.len() == 0u64
+        assert rep2.put == 0u64
+        assert rep2.deleted == 0u64
+        assert rep2.skipped == 2u64
+    }
+}
+
+test "transfer_key retries transient errors on Store.get too" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, NoDns, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/v1/obj" },
+            503u16,
+            "busy",
+        ))
+        let src = bsync.Store.Http(bsync.HttpStore.with_mode("http://relay.local", Option.None, bsync.UploadMode.Stream))
+        let dst = bsync.Store.Mem(bsync.MemStore.new())
+        let got_transient = try {
+            let _ = bsync.transfer_key(src, mut dst, "a.txt", 2u64, 0u64)?
+            false
+        } catch {
+            bsync.SyncError.Transient { .. } => true
+            bsync.SyncError.Auth { .. } | bsync.SyncError.NotFound { .. } | bsync.SyncError.ReadOnly | bsync.SyncError.TooLarge { .. } | bsync.SyncError.Io { .. } => false
+        }
+        assert got_transient
+        // 1 initial attempt + 2 retries = 3 GET attempts
+        assert http.ClientStubCtrl.request_count() == 3u64
+    }
+}
+
+test "plan property: applying a plan makes a follow-up plan empty" {
+    verify.property(verify.TrialOptions { name: "plan_idempotent", seed: 42u64, trials: 100u64 }) { mut random =>
+        provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, NoDns, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let src_m = bsync.MemStore.new()
+            let dst_m = bsync.MemStore.new()
+            let names = ["a.txt", "b.txt", "dir/c.txt", "dir/d.txt", "e.bin"]
+
+            for name in names {
+                let mode = random.pick(4u64)
+                if mode == 1u64 || mode == 3u64 {
+                    let v = random.pick(5u64)
+                    mem_put_text(mut src_m, name, "src-${v}")
+                }
+                if mode == 2u64 || mode == 3u64 {
+                    let v = random.pick(5u64)
+                    mem_put_text(mut dst_m, name, "dst-${v}")
+                }
+            }
+
+            let src = bsync.Store.Mem(src_m)
+            let dst = bsync.Store.Mem(dst_m)
+
+            let ok = try {
+                let _ = bsync.sync_once(
+                    src,
+                    mut dst,
+                    bsync.PlanOptions { delete_extraneous: true },
+                    bsync.ApplyOptions { dry_run: false, max_retries: 1u64, concurrency: 1u64, base_backoff_ms: 0u64 },
+                )?
+                let (after_ops, _) = bsync.sync_once(
+                    src,
+                    mut dst,
+                    bsync.PlanOptions { delete_extraneous: true },
+                    bsync.ApplyOptions { dry_run: true, max_retries: 1u64, concurrency: 1u64, base_backoff_ms: 0u64 },
+                )?
+                after_ops.len() == 0u64
+            } catch {
+                bsync.SyncError.Transient { .. }
+                | bsync.SyncError.Auth { .. }
+                | bsync.SyncError.NotFound { .. }
+                | bsync.SyncError.ReadOnly
+                | bsync.SyncError.TooLarge { .. }
+                | bsync.SyncError.Io { .. } => false
+            }
+            ok
+        }
+    }
+}
+
+// ── 2. LocalStore streaming, dotfiles, .gitignore, symlinks, file<->dir, StatCache ──
+
+test "LocalStore streams multi-chunk files, syncs dotfiles, skips .git and temp files" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, NoDns, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Fs.make_dir_all("/src/sub")?
+        std.sys.Fs.make_dir_all("/src/ignored_dir")?
+        std.sys.Fs.make_dir_all("/src/.git")?
+        std.sys.Fs.make_dir_all("/src/.github")?
+        std.sys.write_text("/src/.gitignore", "ignored_dir/\n*.log\n")?
+        std.sys.write_text("/src/.env.example", "FOO=bar\n")?
+        std.sys.write_text("/src/.github/ci.yml", "name: ci\n")?
+        std.sys.write_text("/src/.git/HEAD", "ref: refs/heads/main\n")?
+        std.sys.write_text("/src/.bsync.tmp.123.456.junk", "partial")?
+        std.sys.write_text("/src/ignored_dir/secret.txt", "skip me")?
+        std.sys.write_text("/src/debug.log", "skip log")?
+
+        let big = std.bytes.Bytes.with_capacity(153600u64)
+        for i in 0..153600u64 {
+            big.push_byte(((i * 31u64 + 7u64) & 255u64).to_u8())
+        }
+        let expected_hash = bsync.blake3_hex(big.view_of())
+        std.sys.Fs.write("/src/sub/blob.bin", std.bytes.Bytes.into_vec(move big))?
+
+        let src = bsync.Store.Local(bsync.LocalStore.new_source("/src"))
+        let dst = bsync.Store.Local(bsync.LocalStore.new_target("/dst"))
+
+        let (_, rep) = bsync.sync_once(
+            src,
+            mut dst,
+            bsync.PlanOptions { delete_extraneous: true },
+            bsync.ApplyOptions { dry_run: false, max_retries: 2u64, concurrency: 4u64, base_backoff_ms: 0u64 },
+        )?
+        // .gitignore, .env.example, .github/ci.yml, sub/blob.bin = 4 files
+        assert rep.put == 4u64
+        assert std.sys.Fs.exists("/dst/.env.example")?
+        assert std.sys.Fs.exists("/dst/.github/ci.yml")?
+        assert std.sys.Fs.exists("/dst/.gitignore")?
+        assert !(std.sys.Fs.exists("/dst/.git/HEAD")?)
+        assert !(std.sys.Fs.exists("/dst/.bsync.tmp.123.456.junk")?)
+        assert !(std.sys.Fs.exists("/dst/debug.log")?)
+        assert !(std.sys.Fs.exists("/dst/ignored_dir/secret.txt")?)
+
+        let dst_bytes = std.sys.Fs.read("/dst/sub/blob.bin")?
+        assert dst_bytes.len() == 153600u64
+        assert bsync.blake3_hex(dst_bytes.view_of()) == expected_hash
+
+        // Target store must NOT honor .gitignore written inside dst
+        let dst_entries = bsync.Store.list(dst)?
+        assert dst_entries.len() == 4u64
+    }
+}
+
+test "LocalStore refuses symlink escapes outside root on get, put, and delete" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, NoDns, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.make_dir_all("/root")?
+        std.sys.write_text("/outside/secret.txt", "TOP_SECRET")?
+        std.sys.Fs.symlink("/outside", "/root/escape")?
+
+        let store = bsync.LocalStore.new_target("/root")
+        let get_blocked = try {
+            let s = bsync.LocalStore.get(store, "escape/secret.txt")?
+            bsync.ByteStream.close(move s)
+            false
+        } catch {
+            bsync.SyncError.Io { .. } => true
+            bsync.SyncError.Transient { .. } | bsync.SyncError.Auth { .. } | bsync.SyncError.NotFound { .. } | bsync.SyncError.ReadOnly | bsync.SyncError.TooLarge { .. } => false
+        }
+        assert get_blocked
+
+        let put_blocked = try {
+            let _ = bsync.LocalStore.put(store, "escape/pwn.txt", bsync.ByteStream.from_bytes(std.bytes.of_str("bad")))?
+            false
+        } catch {
+            bsync.SyncError.Io { .. } => true
+            bsync.SyncError.Transient { .. } | bsync.SyncError.Auth { .. } | bsync.SyncError.NotFound { .. } | bsync.SyncError.ReadOnly | bsync.SyncError.TooLarge { .. } => false
+        }
+        assert put_blocked
+        assert !(std.sys.Fs.exists("/outside/pwn.txt")?)
+
+        let del_blocked = try {
+            bsync.LocalStore.delete(store, "escape/secret.txt")?
+            false
+        } catch {
+            bsync.SyncError.Io { .. } => true
+            bsync.SyncError.Transient { .. } | bsync.SyncError.Auth { .. } | bsync.SyncError.NotFound { .. } | bsync.SyncError.ReadOnly | bsync.SyncError.TooLarge { .. } => false
+        }
+        assert del_blocked
+        assert std.sys.Fs.read_text("/outside/secret.txt")? == "TOP_SECRET"
+    }
+}
+
+test "sync_once handles file <-> directory replacement cleanly with --delete" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, NoDns, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        // Case A: dst has file "foo", src has "foo/bar.txt"
+        std.sys.Fs.make_dir_all("/a_src/foo")?
+        std.sys.Fs.make_dir_all("/a_dst")?
+        std.sys.write_text("/a_src/foo/bar.txt", "nested")?
+        std.sys.write_text("/a_dst/foo", "plain")?
+
+        let dst_a = bsync.Store.Local(bsync.LocalStore.new_target("/a_dst"))
+        let (_, rep_a) = bsync.sync_once(
+            bsync.Store.Local(bsync.LocalStore.new_source("/a_src")),
+            mut dst_a,
+            bsync.PlanOptions { delete_extraneous: true },
+            bsync.ApplyOptions { dry_run: false, max_retries: 1u64, concurrency: 2u64, base_backoff_ms: 0u64 },
+        )?
+        assert rep_a.deleted == 1u64
+        assert rep_a.put == 1u64
+        assert std.sys.Fs.read_text("/a_dst/foo/bar.txt")? == "nested"
+
+        // Case B: dst has "foo/bar.txt", src has plain file "foo"
+        std.sys.Fs.make_dir_all("/b_src")?
+        std.sys.Fs.make_dir_all("/b_dst/foo")?
+        std.sys.write_text("/b_src/foo", "now-a-file")?
+        std.sys.write_text("/b_dst/foo/bar.txt", "old-nested")?
+
+        let dst_b = bsync.Store.Local(bsync.LocalStore.new_target("/b_dst"))
+        let (_, rep_b) = bsync.sync_once(
+            bsync.Store.Local(bsync.LocalStore.new_source("/b_src")),
+            mut dst_b,
+            bsync.PlanOptions { delete_extraneous: true },
+            bsync.ApplyOptions { dry_run: false, max_retries: 1u64, concurrency: 2u64, base_backoff_ms: 0u64 },
+        )?
+        assert rep_b.deleted == 1u64
+        assert rep_b.put == 1u64
+        assert std.sys.Fs.read_text("/b_dst/foo")? == "now-a-file"
+    }
+}
+
+test "bounded concurrent sync transfers 24 files and StatCache hits on real disk" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("bsync_par_")?
+        defer {
+            let _ = try { std.r#test.TempDir.close(move tmp)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let src_dir = tmp.join("src")?
+        let dst_dir = tmp.join("dst")?
+        std.sys.Fs.make_dir_all(src_dir)?
+        std.sys.Fs.make_dir_all(dst_dir)?
+
+        for i in 0..24u64 {
+            std.sys.write_text("${src_dir}/file_${i}.txt", "content-${i}")?
+        }
+
+        let src_local = bsync.LocalStore.new_source(src_dir)
+        let dst = bsync.Store.Local(bsync.LocalStore.new_target(dst_dir))
+
+        let (_, rep) = bsync.sync_once(
+            bsync.Store.Local(src_local.clone()),
+            mut dst,
+            bsync.PlanOptions { delete_extraneous: true },
+            bsync.ApplyOptions { dry_run: false, max_retries: 2u64, concurrency: 8u64, base_backoff_ms: 0u64 },
+        )?
+        assert rep.put == 24u64
+
+        let cache = bsync.StatCache.new()
+        let first = bsync.LocalStore.list_cached(src_local, mut cache)?
+        assert first.len() == 24u64
+        assert cache.misses == 24u64
+        assert cache.hits == 0u64
+
+        let second = bsync.LocalStore.list_cached(src_local, mut cache)?
+        assert second.len() == 24u64
+        assert cache.hits == 24u64
+        assert cache.misses == 24u64
+
+        std.sys.write_text("${src_dir}/file_0.txt", "updated-content-longer")?
+        let _ = bsync.LocalStore.list_cached(src_local, mut cache)?
+        assert cache.misses == 25u64
+        assert cache.hits == 47u64
+    }
+}
+
+// ── 3. HttpStore streaming GET, chunked PUT, status line, CRLF guard & RelayApp ──
+
+test "parse_http_status_line and try_parse_final_http_status handle binary body, 100 Continue, and truncation" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n")
+    raw.push_byte(255u8)
+    raw.push_byte(254u8)
+    assert bsync.parse_http_status_line(raw.view_of())? == 200u16
+    assert bsync.try_parse_final_http_status(raw.view_of())? == Option.Some(200u16)
+
+    // Truncated status line without \r\n\r\n must NOT be accepted as complete
+    assert bsync.try_parse_final_http_status(std.bytes.of_str("HTTP/1.1 200").view_of())? == Option.None
+
+    // 100 Continue followed by 200 OK must skip 100 and return 200
+    let cont = std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+    assert bsync.try_parse_final_http_status(cont.view_of())? == Option.Some(200u16)
+
+    // Key percent-encoding preserves leading/trailing spaces and % losslessly
+    assert bsync.encode_bsync_key(" foo %20.txt ")? == "%20foo%20%2520.txt%20"
+    assert bsync.percent_decode("%20foo%20%2520.txt%20")? == " foo %20.txt "
+    assert bsync.is_valid_blake3_hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    assert !bsync.is_valid_blake3_hex("NOT_HEX_AT_ALL!!NOT_HEX_AT_ALL!!NOT_HEX_AT_ALL!!NOT_HEX_AT_ALL!!")
+}
+
+test "HttpStore UploadMode.Stream blocks CRLF header injection in key and token" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, NoDns, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let store = bsync.HttpStore {
+            base_url: "http://127.0.0.1:9999",
+            token: Option.Some("ok"),
+            upload_mode: bsync.UploadMode.Stream,
+            chunk_size: 4u64,
+        }
+        let dst = bsync.Store.Http(store)
+        let blocked = try {
+            let _ = bsync.Store.put(mut dst, "bad\r\nX-Inject: 1", bsync.ByteStream.from_bytes(std.bytes.of_str("0123456789")))?
+            false
+        } catch {
+            bsync.SyncError.Io { .. } => true
+            bsync.SyncError.Transient { .. } | bsync.SyncError.Auth { .. } | bsync.SyncError.NotFound { .. } | bsync.SyncError.ReadOnly | bsync.SyncError.TooLarge { .. } => false
+        }
+        assert blocked
+    }
+}
+
+test "HttpStore streams GET with Content-Length and enforces 401 Auth" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, NoDns, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.set_chunk_size(16u64)
+
+        let payload = "streaming-over-http-into-local-atomic-file!"
+        let expected_hash = bsync.blake3_hex(std.bytes.of_str(payload).view_of())
+        let list_json = std.json.encode<Vec<bsync.Entry>>([
+            bsync.Entry { key: "hello.txt", size: payload.len(), hash: expected_hash.clone() }
+        ])
+
+        let obj_headers = http.ClientHeaders.new()
+        let _ = obj_headers.set("Content-Length", "${payload.len()}")?
+
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/v1/list" },
+            200u16,
+            list_json,
+        ))
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/v1/obj" },
+            200u16,
+            move obj_headers,
+            std.bytes.of_str(payload),
+        ))
+
+        let src = bsync.Store.Http(bsync.HttpStore.with_mode("http://relay.local", Option.Some("tok"), bsync.UploadMode.Stream))
+        let dst = bsync.Store.Local(bsync.LocalStore.new_target("/downloaded"))
+
+        let (_, rep) = bsync.sync_once(
+            src,
+            mut dst,
+            bsync.PlanOptions { delete_extraneous: false },
+            bsync.ApplyOptions { dry_run: false, max_retries: 1u64, concurrency: 4u64, base_backoff_ms: 0u64 },
+        )?
+        assert rep.put == 1u64
+        assert rep.bytes == payload.len()
+        assert std.sys.Fs.read_text("/downloaded/hello.txt")? == payload
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/v1/list" },
+            401u16,
+            "Unauthorized",
+        ))
+        let got_auth = try {
+            let _ = bsync.Store.list(src)?
+            false
+        } catch {
+            bsync.SyncError.Auth { .. } => true
+            bsync.SyncError.Transient { .. } | bsync.SyncError.NotFound { .. } | bsync.SyncError.ReadOnly | bsync.SyncError.TooLarge { .. } | bsync.SyncError.Io { .. } => false
+        }
+        assert got_auth
+    }
+}
+
+test "HttpStore UploadMode.Chunked sends exact offsets, part bytes, and BLAKE3 commit header" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, NoDns, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let payload = "0123456789abcdefghijklmnopqrstuvwxyz0123456789"
+        let expected_hash = bsync.blake3_hex(std.bytes.of_str(payload).view_of())
+
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Post,
+            http.StubMatch.Exact { path: "/v1/uploads" },
+            200u16,
+            std.json.encode<bsync.UploadSession>(bsync.UploadSession { id: "up_test_1" }),
+        ))
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Put,
+            http.StubMatch.Exact { path: "/v1/uploads/part" },
+            200u16,
+            "OK",
+        ))
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Post,
+            http.StubMatch.Exact { path: "/v1/uploads/commit" },
+            200u16,
+            std.json.encode<bsync.Entry>(bsync.Entry {
+                key: "big.bin",
+                size: payload.len(),
+                hash: expected_hash.clone(),
+            }),
+        ))
+
+        let store = bsync.HttpStore {
+            base_url: "http://relay.local",
+            token: Option.Some("tok"),
+            upload_mode: bsync.UploadMode.Chunked,
+            chunk_size: 16u64,
+        }
+        let dst = bsync.Store.Http(store)
+        let entry = bsync.Store.put(mut dst, "big.bin", bsync.ByteStream.from_bytes(std.bytes.of_str(payload)))?
+        assert entry.size == payload.len()
+        assert entry.hash == expected_hash
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 5u64
+        assert reqs[1].headers.get("X-Bsync-Offset") == Option.Some("0")
+        assert reqs[2].headers.get("X-Bsync-Offset") == Option.Some("16")
+        assert reqs[3].headers.get("X-Bsync-Offset") == Option.Some("32")
+        assert reqs[4].headers.get("X-Bsync-Blake3") == Option.Some(expected_hash)
+    }
+}
+
+test "RelayApp enforces auth, 404, prefix isolation, idempotent retries, and preserves data on bad commit" {
+    let cfg = bsync.RelayConfig {
+        target: bsync.Store.Local(bsync.LocalStore.new_target("/relay")),
+        prefix: "vm-42",
+        staging_dir: "/relay-staging",
+        token: Option.Some("s3cret"),
+        port: 0u16,
+        bind_all: false,
+        max_body_bytes: 1024u64,
+        max_upload_bytes: 64u64,
+    }
+    provide {
+        std.sys.MemFs,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Fixed,
+        std.sys.Stdio.Null,
+        NoDns,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        bsync.RelayApp(cfg),
+    } {
+        // Seed another tenant's data to confirm prefix isolation
+        std.sys.Fs.make_dir_all("/relay/vm-99")?
+        std.sys.write_text("/relay/vm-99/other.txt", "tenant99")?
+
+        assert http.call(http.Method.Get, "/healthz").status == 200u16
+
+        // Auth checks on read and mutating routes
+        assert http.call(http.Method.Get, "/v1/list").status == 401u16
+        assert http.call(http.Method.Get, "/v1/list", "Authorization: Bearer s3creX\r\n", "").status == 401u16
+        assert http.call(http.Method.Put, "/v1/obj", "X-Bsync-Key: a.txt\r\n", "x").status == 401u16
+        assert http.call(http.Method.Delete, "/v1/obj", "X-Bsync-Key: a.txt\r\n", "").status == 401u16
+        assert http.call(http.Method.Post, "/v1/uploads", "X-Bsync-Key: a.txt\r\n", "").status == 401u16
+
+        // Missing key returns 404 (not 400)
+        assert http.call(
+            http.Method.Get,
+            "/v1/obj",
+            "Authorization: Bearer s3cret\r\nX-Bsync-Key: missing.txt\r\n",
+            "",
+        ).status == 404u16
+
+        // Direct PUT + traversal guard + internal staging name guard
+        assert http.call(
+            http.Method.Put,
+            "/v1/obj",
+            "Authorization: Bearer s3cret\r\nX-Bsync-Key: important.txt\r\n",
+            "ORIGINAL_DATA",
+        ).status == 200u16
+        assert http.call(
+            http.Method.Put,
+            "/v1/obj",
+            "Authorization: Bearer s3cret\r\nX-Bsync-Key: ../escape.txt\r\n",
+            "nope",
+        ).status == 400u16
+        assert http.call(
+            http.Method.Put,
+            "/v1/obj",
+            "Authorization: Bearer s3cret\r\nX-Bsync-Key: .bsync-staging/up.part\r\n",
+            "nope",
+        ).status == 400u16
+
+        // Tenant vm-42 listing never sees vm-99
+        let list_r = http.call(http.Method.Get, "/v1/list", "Authorization: Bearer s3cret\r\n", "")
+        assert list_r.status == 200u16
+        let list_txt = match list_r.body { .Text(s) => s, _ => "" }
+        let entries = std.json.decode<Vec<bsync.Entry>>(list_txt)?
+        assert entries.len() == 1u64
+        assert entries[0].key == "important.txt"
+
+        // Chunked upload with BAD BLAKE3 must NOT overwrite or delete ORIGINAL_DATA, and cleans staging
+        let s1 = http.call(
+            http.Method.Post,
+            "/v1/uploads",
+            "Authorization: Bearer s3cret\r\nX-Bsync-Key: important.txt\r\n",
+            "",
+        )
+        let s1_txt = match s1.body { .Text(s) => s, _ => "" }
+        let sess1 = std.json.decode<bsync.UploadSession>(s1_txt)?
+
+        // Exceeding max_upload_bytes (64 B) rejected with 413
+        assert http.call(
+            http.Method.Put,
+            "/v1/uploads/part",
+            "Authorization: Bearer s3cret\r\nX-Bsync-Upload-Id: ${sess1.id}\r\nX-Bsync-Offset: 60\r\n",
+            "1234567890",
+        ).status == 413u16
+
+        assert http.call(
+            http.Method.Put,
+            "/v1/uploads/part",
+            "Authorization: Bearer s3cret\r\nX-Bsync-Upload-Id: ${sess1.id}\r\nX-Bsync-Offset: 0\r\n",
+            "CORRUPT",
+        ).status == 200u16
+
+        // Missing X-Bsync-Blake3 on commit rejected with 400 (keeps staging alive until real commit or bad-key commit)
+        assert http.call(
+            http.Method.Post,
+            "/v1/uploads/commit",
+            "Authorization: Bearer s3cret\r\nX-Bsync-Upload-Id: ${sess1.id}\r\nX-Bsync-Key: important.txt\r\n",
+            "",
+        ).status == 400u16
+
+        // Wrong key on commit rejected
+        assert http.call(
+            http.Method.Post,
+            "/v1/uploads/commit",
+            "Authorization: Bearer s3cret\r\nX-Bsync-Upload-Id: ${sess1.id}\r\nX-Bsync-Key: other.txt\r\nX-Bsync-Blake3: 0000\r\n",
+            "",
+        ).status == 400u16
+        // Pre-existing file untouched AND staging cleaned up
+        assert std.sys.Fs.read_text("/relay/vm-42/important.txt")? == "ORIGINAL_DATA"
+        assert !(std.sys.Fs.exists("/relay-staging/${sess1.id}.part")?)
+
+        // Idempotent retried part at offset 0 -> commit with real hash succeeds cleanly
+        let s2 = http.call(
+            http.Method.Post,
+            "/v1/uploads",
+            "Authorization: Bearer s3cret\r\nX-Bsync-Key: chunked.txt\r\n",
+            "",
+        )
+        let s2_txt = match s2.body { .Text(s) => s, _ => "" }
+        let sess2 = std.json.decode<bsync.UploadSession>(s2_txt)?
+
+        assert http.call(
+            http.Method.Put,
+            "/v1/uploads/part",
+            "Authorization: Bearer s3cret\r\nX-Bsync-Upload-Id: ${sess2.id}\r\nX-Bsync-Offset: 0\r\n",
+            "HELLO-",
+        ).status == 200u16
+        // Retry same part at offset 0 (must overwrite, NOT duplicate!)
+        assert http.call(
+            http.Method.Put,
+            "/v1/uploads/part",
+            "Authorization: Bearer s3cret\r\nX-Bsync-Upload-Id: ${sess2.id}\r\nX-Bsync-Offset: 0\r\n",
+            "HELLO-",
+        ).status == 200u16
+        assert http.call(
+            http.Method.Put,
+            "/v1/uploads/part",
+            "Authorization: Bearer s3cret\r\nX-Bsync-Upload-Id: ${sess2.id}\r\nX-Bsync-Offset: 6\r\n",
+            "WORLD",
+        ).status == 200u16
+
+        let ok_hash = bsync.blake3_hex(std.bytes.of_str("HELLO-WORLD").view_of())
+        assert http.call(
+            http.Method.Post,
+            "/v1/uploads/commit",
+            "Authorization: Bearer s3cret\r\nX-Bsync-Upload-Id: ${sess2.id}\r\nX-Bsync-Key: chunked.txt\r\nX-Bsync-Blake3: ${ok_hash}\r\n",
+            "",
+        ).status == 200u16
+        assert std.sys.Fs.read_text("/relay/vm-42/chunked.txt")? == "HELLO-WORLD"
+        assert !(std.sys.Fs.exists("/relay-staging/${sess2.id}.part")?)
+
+        // GET exceeding max_body_bytes (1024 B) returns 413 instead of OOMing
+        let big = std.bytes.Bytes.with_capacity(1500u64)
+        for _ in 0..1500u64 { big.push_byte(65u8) }
+        std.sys.Fs.write("/relay/vm-42/oversize.bin", std.bytes.Bytes.into_vec(move big))?
+        assert http.call(
+            http.Method.Get,
+            "/v1/obj",
+            "Authorization: Bearer s3cret\r\nX-Bsync-Key: oversize.bin\r\n",
+            "",
+        ).status == 413u16
+    }
+}
+
+test "rel_key_for_event filters .git, temp files, and outside paths while allowing dotfiles" {
+    assert bsync.rel_key_for_event("/ws", "/ws/src/app.blood") == Option.Some("src/app.blood")
+    assert bsync.rel_key_for_event("/ws", "/ws/.env.example") == Option.Some(".env.example")
+    assert bsync.rel_key_for_event("/ws", "/ws/.git/HEAD") == Option.None
+    assert bsync.rel_key_for_event("/ws", "/ws/.git") == Option.None
+    assert bsync.rel_key_for_event("/ws", "/ws/.bsync.tmp.1.2.x") == Option.None
+    assert bsync.rel_key_for_event("/ws", "/other/file.txt") == Option.None
+}
+
+// ── 4. S3Store SigV4, XML parsing, and multipart/abort protocol ──
+
+test "S3 SigV4 matches official AWS GET Object test vector and URI encoding rules" {
+    assert bsync.s3_uri_encode("a/b c&d~-_.txt", false) == "a/b%20c%26d~-_.txt"
+    assert bsync.s3_uri_encode("a/b", true) == "a%2Fb"
+
+    let hdrs = bsync.s3_sign_request(bsync.S3SignInput {
+        access_key: "AKIAIOSFODNN7EXAMPLE",
+        secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        session_token: Option.None,
+        aws_region: "us-east-1",
+        method: "GET",
+        host: "examplebucket.s3.amazonaws.com",
+        canonical_uri: "/test.txt",
+        canonical_query: "",
+        extra_headers: [("Range", "bytes=0-9")],
+        payload_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        amz_date: "20130524T000000Z",
+    })
+    let auth = ""
+    for (k, v) in hdrs {
+        if k == "Authorization" {
+            auth = v.clone()
+        }
+    }
+    assert auth == "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+}
+
+test "S3 XML parser decodes ListObjectsV2 entities, attributes, CDATA, and rejects non-S3/Error payloads" {
+    let xml = "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><IsTruncated>true</IsTruncated><NextContinuationToken encoding=\"b64\">tok&amp;2</NextContinuationToken><Contents xml:space=\"preserve\"><Key xml:space=\"preserve\">pfx/a&amp;b&#x20;c.txt</Key><Size>42</Size><ETag><![CDATA[\"deadbeef\"]]></ETag></Contents></ListBucketResult>"
+    let page = bsync.s3_parse_list_v2(xml)?
+    assert page.truncated
+    assert page.next_token == Option.Some("tok&2")
+    assert page.objects.len() == 1u64
+    assert page.objects[0].key == "pfx/a&b c.txt"
+    assert page.objects[0].size == 42u64
+    assert page.objects[0].etag == "deadbeef"
+
+    assert bsync.s3_parse_upload_id("<InitiateMultipartUploadResult><UploadId>up_42</UploadId></InitiateMultipartUploadResult>")? == "up_42"
+
+    // Non-S3 HTML 200 OK must fail (never return empty list that wipes --delete target)
+    let html_rejected = try {
+        let _ = bsync.s3_parse_list_v2("<html><body>Proxy login required</body></html>")?
+        false
+    } catch {
+        bsync.SyncError.Io { .. } => true
+        bsync.SyncError.Transient { .. } | bsync.SyncError.Auth { .. } | bsync.SyncError.NotFound { .. } | bsync.SyncError.ReadOnly | bsync.SyncError.TooLarge { .. } => false
+    }
+    assert html_rejected
+
+    // Truncated ListBucketResult (missing closing tag or <IsTruncated>) must fail as Transient
+    let trunc_rejected = try {
+        let _ = bsync.s3_parse_list_v2("<ListBucketResult><Name>demo</Name>")?
+        false
+    } catch {
+        bsync.SyncError.Transient { .. } => true
+        bsync.SyncError.Io { .. } | bsync.SyncError.Auth { .. } | bsync.SyncError.NotFound { .. } | bsync.SyncError.ReadOnly | bsync.SyncError.TooLarge { .. } => false
+    }
+    assert trunc_rejected
+
+    let missing_istrunc = try {
+        let _ = bsync.s3_parse_list_v2("<ListBucketResult><Name>demo</Name></ListBucketResult>")?
+        false
+    } catch {
+        bsync.SyncError.Transient { .. } => true
+        bsync.SyncError.Io { .. } | bsync.SyncError.Auth { .. } | bsync.SyncError.NotFound { .. } | bsync.SyncError.ReadOnly | bsync.SyncError.TooLarge { .. } => false
+    }
+    assert missing_istrunc
+
+    // 200 OK XML <Error> with InternalError must fail as Transient
+    let err200_transient = try {
+        bsync.s3_check_xml_ok("<Error><Code>InternalError</Code><Message>try again</Message></Error>", "CompleteMultipartUploadResult", "CompleteMultipartUpload")?
+        false
+    } catch {
+        bsync.SyncError.Transient { .. } => true
+        bsync.SyncError.Io { .. } | bsync.SyncError.Auth { .. } | bsync.SyncError.NotFound { .. } | bsync.SyncError.ReadOnly | bsync.SyncError.TooLarge { .. } => false
+    }
+    assert err200_transient
+}
+
+test "S3Store list rejects truncated page without token and skips vanished HEAD 404 objects" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, NoDns, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let s3 = bsync.S3Store {
+            endpoint: "http://127.0.0.1:9000/s3proxy",
+            aws_region: "us-east-1",
+            bucket: "demo",
+            prefix: "ws",
+            access_key: "ak",
+            secret_key: "sk",
+            session_token: Option.None,
+            part_size: 16u64,
+        }
+
+        // Endpoint path prefix `/s3proxy` is preserved in wire path, and HEAD 404 vanishes cleanly
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/s3proxy/demo" },
+            200u16,
+            "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>ws/vanished.txt</Key><Size>5</Size><ETag>\"e1\"</ETag></Contents><Contents><Key>ws/alive.txt</Key><Size>5</Size><ETag>\"e2\"</ETag></Contents></ListBucketResult>",
+        ))
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Head,
+            http.StubMatch.Exact { path: "/s3proxy/demo/ws/vanished.txt" },
+            404u16,
+            "",
+        ))
+        let alive_hdrs = http.ClientHeaders.new()
+        let _ = alive_hdrs.set("x-amz-meta-bsync-blake3", "abcd")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Head,
+            http.StubMatch.Exact { path: "/s3proxy/demo/ws/alive.txt" },
+            200u16,
+            move alive_hdrs,
+            [],
+        ))
+
+        let listed = bsync.S3Store.list(s3)?
+        assert listed.len() == 1u64
+        assert listed[0].key == "alive.txt"
+        assert listed[0].hash == "abcd"
+
+        // IsTruncated=true with missing NextContinuationToken must fail, NOT return partial list
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/s3proxy/demo" },
+            200u16,
+            "<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>",
+        ))
+        let trunc_failed = try {
+            let _ = bsync.S3Store.list(s3)?
+            false
+        } catch {
+            bsync.SyncError.Io { .. } => true
+            bsync.SyncError.Transient { .. } | bsync.SyncError.Auth { .. } | bsync.SyncError.NotFound { .. } | bsync.SyncError.ReadOnly | bsync.SyncError.TooLarge { .. } => false
+        }
+        assert trunc_failed
+    }
+}
+
+test "S3Store multipart happy path skips CopyObject with expected_blake3 and aborts with uploadId on failure" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, NoDns, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let s3 = bsync.S3Store {
+            endpoint: "http://127.0.0.1:9000",
+            aws_region: "us-east-1",
+            bucket: "demo",
+            prefix: "ws",
+            access_key: "ak",
+            secret_key: "sk",
+            session_token: Option.Some("st"),
+            part_size: 16u64,
+        }
+
+        // 1. Multipart happy path with expected_blake3: POST ?uploads= -> 2x PUT parts -> POST ?uploadId= (no CopyObject!)
+        let payload = "0123456789abcdef012345"
+        let want_hash = bsync.blake3_hex(std.bytes.of_str(payload).view_of())
+        let part_hdrs = http.ClientHeaders.new()
+        let _ = part_hdrs.set("ETag", "\"etag-part\"")?
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Post,
+            http.StubMatch.Exact { path: "/demo/ws/multi.bin" },
+            200u16,
+            "<InitiateMultipartUploadResult><UploadId>up_ok_1</UploadId><CompleteMultipartUploadResult><ETag>\"ok-2\"</ETag></CompleteMultipartUploadResult></InitiateMultipartUploadResult>",
+        ))
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Put,
+            http.StubMatch.Exact { path: "/demo/ws/multi.bin" },
+            200u16,
+            move part_hdrs,
+            [],
+        ))
+
+        let dst = bsync.Store.S3(s3)
+        let stream = bsync.ByteStream.with_expected_blake3(
+            bsync.ByteStream.from_bytes(std.bytes.of_str(payload)),
+            Option.Some(want_hash.clone()),
+        )
+        let ent = bsync.Store.put(mut dst, "multi.bin", move stream)?
+        assert ent.size == payload.len()
+        assert ent.hash == want_hash
+        let reqs_ok = http.ClientStubCtrl.requests()
+        // Exactly 4 requests: POST ?uploads=, PUT part 1, PUT part 2, POST ?uploadId= (0 CopyObject!)
+        assert reqs_ok.len() == 4u64
+        assert reqs_ok[0].url.ends_with("?uploads=")
+        assert reqs_ok[0].headers.get("x-amz-meta-bsync-blake3") == Option.Some(want_hash)
+        assert reqs_ok[0].headers.get("x-amz-security-token") == Option.Some("st")
+        assert reqs_ok[1].url.ends_with("?partNumber=1&uploadId=up_ok_1")
+        assert reqs_ok[2].url.ends_with("?partNumber=2&uploadId=up_ok_1")
+        assert reqs_ok[3].url.ends_with("?uploadId=up_ok_1")
+
+        // 2. Multipart failure on part upload MUST send DELETE ?uploadId=up_abort_1
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Post,
+            http.StubMatch.Exact { path: "/demo/ws/big.bin" },
+            200u16,
+            "<InitiateMultipartUploadResult><UploadId>up_abort_1</UploadId></InitiateMultipartUploadResult>",
+        ))
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Put,
+            http.StubMatch.Exact { path: "/demo/ws/big.bin" },
+            500u16,
+            "boom",
+        ))
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Delete,
+            http.StubMatch.Exact { path: "/demo/ws/big.bin" },
+            204u16,
+            "",
+        ))
+        let failed = try {
+            let _ = bsync.Store.put(mut dst, "big.bin", bsync.ByteStream.from_bytes(std.bytes.of_str(payload)))?
+            false
+        } catch {
+            bsync.SyncError.Transient { .. } => true
+            bsync.SyncError.Auth { .. } | bsync.SyncError.NotFound { .. } | bsync.SyncError.ReadOnly | bsync.SyncError.TooLarge { .. } | bsync.SyncError.Io { .. } => false
+        }
+        assert failed
+        let reqs_all = http.ClientStubCtrl.requests()
+        let last = reqs_all[reqs_all.len() - 1u64]
+        assert last.method == http.Method.Delete
+        assert last.url.ends_with("?uploadId=up_abort_1")
+
+        // 3. Multipart expected_blake3 mismatch aborts BEFORE CompleteMultipartUpload (never commits stale hash)
+        http.ClientStubCtrl.clear_routes()
+        let ph3 = http.ClientHeaders.new()
+        let _ = ph3.set("ETag", "\"etag-p\"")?
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Post,
+            http.StubMatch.Exact { path: "/demo/ws/changed.bin" },
+            200u16,
+            "<InitiateMultipartUploadResult><UploadId>up_mismatch_1</UploadId></InitiateMultipartUploadResult>",
+        ))
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Put,
+            http.StubMatch.Exact { path: "/demo/ws/changed.bin" },
+            200u16,
+            move ph3,
+            [],
+        ))
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Delete,
+            http.StubMatch.Exact { path: "/demo/ws/changed.bin" },
+            204u16,
+            "",
+        ))
+        let mismatch_stream = bsync.ByteStream.with_expected_blake3(
+            bsync.ByteStream.from_bytes(std.bytes.of_str(payload)),
+            Option.Some("0000000000000000000000000000000000000000000000000000000000000000"),
+        )
+        let mismatch_aborted = try {
+            let _ = bsync.Store.put(mut dst, "changed.bin", move mismatch_stream)?
+            false
+        } catch {
+            bsync.SyncError.Transient { .. } => true
+            bsync.SyncError.Auth { .. } | bsync.SyncError.NotFound { .. } | bsync.SyncError.ReadOnly | bsync.SyncError.TooLarge { .. } | bsync.SyncError.Io { .. } => false
+        }
+        assert mismatch_aborted
+        let reqs_m = http.ClientStubCtrl.requests()
+        let last_m = reqs_m[reqs_m.len() - 1u64]
+        assert last_m.method == http.Method.Delete
+        assert last_m.url.ends_with("?uploadId=up_mismatch_1")
+    }
+}
+
+test "Entry metadata diff, JSON backward-compat, and maybe_compress_zstd gate" {
+    // 1. Legacy JSON without mtime_ns/exec decodes cleanly to None; omit_empty skips None on encode
+    let legacy = std.json.decode<bsync.Entry>("{\"key\":\"a.txt\",\"size\":3,\"hash\":\"abc\"}")?
+    assert legacy.key == "a.txt"
+    assert legacy.mtime_ns is .None
+    assert legacy.exec is .None
+    let encoded_min = std.json.encode<bsync.Entry>(legacy)
+    assert !encoded_min.contains("mtime_ns")
+    assert !encoded_min.contains("exec")
+
+    // 2. entries_match: mtime-only drift does NOT trigger Put; exec flip DOES; None on either side stays compatible
+    let base = bsync.Entry { key: "run.sh", size: 10u64, hash: "h1", mtime_ns: Option.Some(1000), exec: Option.Some(false) }
+    let diff_mtime = bsync.Entry { key: "run.sh", size: 10u64, hash: "h1", mtime_ns: Option.Some(9999), exec: Option.Some(false) }
+    let diff_exec = bsync.Entry { key: "run.sh", size: 10u64, hash: "h1", mtime_ns: Option.Some(1000), exec: Option.Some(true) }
+    let legacy_peer = bsync.Entry { key: "run.sh", size: 10u64, hash: "h1", mtime_ns: Option.None, exec: Option.None }
+    assert bsync.entries_match(base, diff_mtime)
+    assert !bsync.entries_match(base, diff_exec)
+    assert bsync.entries_match(diff_exec, legacy_peer)
+    assert bsync.entries_match(legacy_peer, diff_exec)
+
+    // 3. maybe_compress_zstd skips small payloads (<512 B) and compresses repetitive text (>=10% savings)
+    let (_, small_used) = bsync.maybe_compress_zstd(std.bytes.of_str("tiny").view_of())
+    assert !small_used
+    let rep = std.bytes.Bytes.with_capacity(4096u64)
+    for _ in 0..128u64 {
+        rep.push_str("fn hello() { let x = 42; }\n")
+    }
+    let (comp, comp_used) = bsync.maybe_compress_zstd(rep.view_of())
+    assert comp_used
+    assert comp.len() < rep.len() / 4u64
+
+    // 4. is_racy_coarse_timestamp never overflows on extreme i64; header_has_token honors ;q=0
+    assert !bsync.is_racy_coarse_timestamp(-8000000000000000000, 1798463965000000000, 1798463965000000000)
+    assert bsync.is_racy_coarse_timestamp(1798463965000000000, 1798463965000000000, 1798463965000000000)
+    assert !bsync.header_has_token(Option.Some("zstd;q=0"), "zstd")
+    assert !bsync.header_has_token(Option.Some("gzip, zstd;q=0.000"), "zstd")
+    assert bsync.header_has_token(Option.Some("gzip, zstd;q=0.8"), "zstd")
+}
+
+priv fn call_app_bytes(method: http.Method, target: str, headers: str, body: [u8]) -> http.Response
+    needs { http.App }
+    fails { http.RouteConflict }
+{
+    let router = http.compile_app()?
+    let rx = std.bytes.Bytes.with_capacity(headers.len() + body.len() + 128u64)
+    rx.push_str("${http.method_name(method)} ${target} HTTP/1.1\r\nHost: localhost\r\n${headers}Content-Length: ${body.len()}\r\n\r\n")
+    rx.push_bytes(body)
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, rx.len()) {
+        .Whole { req: wire } => {
+            let req = http.Request.from_wire(wire, move rx)
+            http.dispatch(router, mut req)
+        }
+        .Refused { status, .. } => http.Response.status(status),
+        .More => http.Response.status(400u16),
+    }
+}
+
+test "RelayApp zstd compression, metadata headers, and 415/400/413 safety guards" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, NoDns, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let local_target = bsync.LocalStore.new_target("/relay-z")
+        let cfg = bsync.RelayConfig {
+            target: bsync.Store.Local(local_target),
+            staging_dir: "/staging-z",
+            token: Option.Some("ztok"),
+            max_body_bytes: 65536u64,
+            max_upload_bytes: 262144u64,
+        }
+        provide { bsync.RelayApp(cfg) } {
+            // 1. GET /v1/list advertises Accept-Encoding: zstd
+            let r_list = http.call(http.Method.Get, "/v1/list", "Authorization: Bearer ztok\r\n", "")
+            assert r_list.status == 200u16
+            assert r_list.headers.contains("Accept-Encoding: zstd")
+
+            // 2. PUT /v1/obj with Content-Encoding: zstd + X-Bsync-Mtime-Ns + X-Bsync-Exec + X-Bsync-Blake3
+            let text_buf = std.bytes.Bytes.with_capacity(8192u64)
+            for _ in 0..256u64 {
+                text_buf.push_str("#!/bin/sh\necho hello world!\n")
+            }
+            let raw_bytes = text_buf.view_of()
+            let want_hash = bsync.blake3_hex(raw_bytes)
+            let z_body = std.compress.zstd.compress(raw_bytes)
+            assert z_body.len() < raw_bytes.len() / 5u64
+
+            let r_put = call_app_bytes(
+                http.Method.Put,
+                "/v1/obj",
+                "Authorization: Bearer ztok\r\nX-Bsync-Key: bin/run.sh\r\nContent-Encoding: zstd\r\nX-Bsync-Blake3: ${want_hash}\r\nX-Bsync-Mtime-Ns: 1705276800000000000\r\nX-Bsync-Exec: 1\r\n",
+                z_body.view_of(),
+            )?
+            assert r_put.status == 200u16
+            let put_txt = match r_put.body { .Text(s) => s, _ => "" }
+            let stored = std.json.decode<bsync.Entry>(put_txt)?
+            assert stored.size == raw_bytes.len()
+            assert stored.hash == want_hash
+            assert stored.mtime_ns == Option.Some(1705276800000000000)
+
+            // 3. GET /v1/obj with Accept-Encoding: zstd returns compressed body + Content-Encoding: zstd + metadata
+            let r_get = http.call(
+                http.Method.Get,
+                "/v1/obj",
+                "Authorization: Bearer ztok\r\nX-Bsync-Key: bin/run.sh\r\nAccept-Encoding: zstd\r\n",
+                "",
+            )
+            assert r_get.status == 200u16
+            assert r_get.headers.contains("Content-Encoding: zstd")
+            assert r_get.headers.contains("X-Bsync-Mtime-Ns: 1705276800000000000")
+            let got_bytes = match r_get.body { .Bytes(b) => b, _ => [] }
+            let decompressed = std.compress.zstd.decompress(got_bytes.view_of(), 65536u64)?
+            assert bsync.blake3_hex(decompressed.view_of()) == want_hash
+
+            // 4. Unsupported Content-Encoding -> 415; corrupt zstd -> 400; zstd bomb (> max_body_bytes) -> 413
+            let r_415 = http.call(
+                http.Method.Put,
+                "/v1/obj",
+                "Authorization: Bearer ztok\r\nX-Bsync-Key: bad.txt\r\nContent-Encoding: br\r\n",
+                "nope",
+            )
+            assert r_415.status == 415u16
+
+            let r_400 = http.call(
+                http.Method.Put,
+                "/v1/obj",
+                "Authorization: Bearer ztok\r\nX-Bsync-Key: bad.txt\r\nContent-Encoding: zstd\r\n",
+                "not valid zstd bytes",
+            )
+            assert r_400.status == 400u16
+
+            let bomb_raw = std.bytes.Bytes.with_capacity(131072u64)
+            for _ in 0..131072u64 {
+                bomb_raw.push_byte(65u8)
+            }
+            let bomb_z = std.compress.zstd.compress(bomb_raw.view_of())
+            let r_413 = call_app_bytes(
+                http.Method.Put,
+                "/v1/obj",
+                "Authorization: Bearer ztok\r\nX-Bsync-Key: bomb.bin\r\nContent-Encoding: zstd\r\n",
+                bomb_z.view_of(),
+            )?
+            assert r_413.status == 413u16
+
+            // 5. Duplicate Content-Encoding -> 415; PUT /v1/uploads/part validates id before decoding zstd & enforces 415/400/413
+            let r_dup = http.call(
+                http.Method.Put,
+                "/v1/obj",
+                "Authorization: Bearer ztok\r\nX-Bsync-Key: dup.txt\r\nContent-Encoding: identity\r\nContent-Encoding: zstd\r\n",
+                "raw",
+            )
+            assert r_dup.status == 415u16
+
+            let r_part_missing = call_app_bytes(
+                http.Method.Put,
+                "/v1/uploads/part",
+                "Authorization: Bearer ztok\r\nX-Bsync-Upload-Id: no_such_upload\r\nX-Bsync-Offset: 0\r\nContent-Encoding: zstd\r\n",
+                bomb_z.view_of(),
+            )?
+            assert r_part_missing.status == 404u16
+
+            let r_start = http.call(
+                http.Method.Post,
+                "/v1/uploads",
+                "Authorization: Bearer ztok\r\nX-Bsync-Key: chunked.bin\r\n",
+                "",
+            )
+            assert r_start.status == 200u16
+            let sess_txt = match r_start.body { .Text(s) => s, _ => "" }
+            let sess = std.json.decode<bsync.UploadSession>(sess_txt)?
+            assert http.call(
+                http.Method.Put,
+                "/v1/uploads/part",
+                "Authorization: Bearer ztok\r\nX-Bsync-Upload-Id: ${sess.id}\r\nX-Bsync-Offset: 0\r\nContent-Encoding: br\r\n",
+                "x",
+            ).status == 415u16
+            assert http.call(
+                http.Method.Put,
+                "/v1/uploads/part",
+                "Authorization: Bearer ztok\r\nX-Bsync-Upload-Id: ${sess.id}\r\nX-Bsync-Offset: 0\r\nContent-Encoding: zstd\r\n",
+                "corrupt",
+            ).status == 400u16
+            assert call_app_bytes(
+                http.Method.Put,
+                "/v1/uploads/part",
+                "Authorization: Bearer ztok\r\nX-Bsync-Upload-Id: ${sess.id}\r\nX-Bsync-Offset: 0\r\nContent-Encoding: zstd\r\n",
+                bomb_z.view_of(),
+            )?.status == 413u16
+            assert http.call(
+                http.Method.Delete,
+                "/v1/uploads",
+                "Authorization: Bearer ztok\r\nX-Bsync-Upload-Id: ${sess.id}\r\n",
+                "",
+            ).status == 204u16
+        }
+
+        // 6. Client-side HttpStore.get rejects unexpected Content-Encoding and maps corrupt zstd cleanly
+        let h_raw = bsync.HttpStore.with_mode("http://stub.local", Option.None, bsync.UploadMode.Stream, false)
+        let h_z = bsync.HttpStore.with_mode("http://stub.local", Option.None, bsync.UploadMode.Chunked, true)
+        let hdr_z = http.ClientHeaders.new()
+        let _ = hdr_z.set("Content-Encoding", "zstd")?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/v1/obj" },
+            200u16,
+            move hdr_z,
+            std.bytes.of_str("not-zstd"),
+        ))
+        // Uncompressed client refuses unexpected Content-Encoding: zstd
+        let rejected_unasked = try {
+            let s = bsync.HttpStore.get(h_raw, "x.txt")?
+            bsync.ByteStream.close(move s)
+            false
+        } catch {
+            bsync.SyncError.Io { .. } => true
+            bsync.SyncError.Transient { .. }
+            | bsync.SyncError.Auth { .. }
+            | bsync.SyncError.NotFound { .. }
+            | bsync.SyncError.ReadOnly
+            | bsync.SyncError.TooLarge { .. } => false
+        }
+        assert rejected_unasked
+
+        // Compressed client opens zstd stream and fails on corrupt zstd bytes during read
+        let corrupt_z_failed = try {
+            let s = bsync.HttpStore.get(h_z, "x.txt")?
+            defer bsync.ByteStream.close(move s)
+            let b = std.bytes.Bytes.with_capacity(64u64)
+            let _ = bsync.ByteStream.read_chunk(mut s, mut b)?
+            false
+        } catch {
+            bsync.SyncError.Io { .. } => true
+            bsync.SyncError.Transient { .. }
+            | bsync.SyncError.Auth { .. }
+            | bsync.SyncError.NotFound { .. }
+            | bsync.SyncError.ReadOnly
+            | bsync.SyncError.TooLarge { .. } => false
+        }
+        assert corrupt_z_failed
+    }
+}

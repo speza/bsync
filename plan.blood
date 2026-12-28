@@ -1,0 +1,392 @@
+namespace bsync
+
+pub const MAX_BACKOFF_MS: u64 = 5000u64
+
+@derive(Eq, Show)
+pub enum Op {
+    Put(str),
+    Delete(str),
+}
+
+@derive(Copy, Eq, Show)
+pub struct PlanOptions {
+    pub delete_extraneous: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ApplyOptions {
+    pub dry_run: bool = false,
+    pub max_retries: u64 = 3u64,
+    pub concurrency: u64 = 8u64,
+    pub base_backoff_ms: u64 = 100u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct SyncReport {
+    pub put: u64,
+    pub deleted: u64,
+    pub skipped: u64,
+    pub bytes: u64,
+}
+
+struct OpOutcome {
+    put: u64,
+    bytes: u64,
+    entry: Entry,
+}
+
+/// Exponential retry delay capped at MAX_BACKOFF_MS (5 s).
+pub fn backoff_ms(base_ms: u64, attempt: u64) -> u64 {
+    if base_ms == 0u64 {
+        return 0u64
+    }
+    let shift = if attempt > 10u64 { 10u64 } else { attempt }
+    let delay = base_ms << shift
+    if delay > MAX_BACKOFF_MS { MAX_BACKOFF_MS } else { delay }
+}
+
+fn sleep_backoff(base_ms: u64, attempt: u64) -> ()
+    needs { std.tasks.Tasks }
+    fails { SyncError }
+{
+    let ms = backoff_ms(base_ms, attempt)
+    if ms == 0u64 {
+        return ()
+    }
+    try {
+        std.tasks.sleep(std.time.millis(ms.to_i64()))?
+    } catch {
+        std.tasks.Cancelled { .. } => fail SyncError.Transient { detail: "sync retry cancelled" }
+    }
+}
+
+pub fn index_entries(move entries: Vec<Entry>) -> Map<str, Entry> {
+    let m: Map<str, Entry> = Map.new()
+    for e in move entries {
+        let key = e.key.clone()
+        m.insert(key, move e)
+    }
+    m
+}
+
+/// Two entries match when content size + BLAKE3 hash agree, and (when both sides track
+/// executable bits) their executable bit agrees. `mtime_ns`-only drift never triggers re-put.
+pub fn entries_match(src: Entry, dst: Entry) -> bool {
+    if dst.size != src.size || dst.hash != src.hash {
+        return false
+    }
+    match (src.exec, dst.exec) {
+        (.Some(se), .Some(de)) => se == de,
+        _ => true,
+    }
+}
+
+/// Pure diff: zero I/O, deterministic key order.
+/// Emits Deletes BEFORE Puts so file <-> directory replacements never collide.
+pub fn plan(src: Map<str, Entry>, dst: Map<str, Entry>, opts: PlanOptions) -> Vec<Op> {
+    let ops: Vec<Op> = []
+
+    if opts.delete_extraneous {
+        let dst_keys: Vec<str> = []
+        let dk = dst.keys_view()
+        for i in 0..dk.len() {
+            dst_keys.push(dk[i].clone())
+        }
+        dst_keys.sort()
+
+        for k in dst_keys {
+            if !src.contains(k) {
+                ops.push(Op.Delete(k.clone()))
+            }
+        }
+    }
+
+    let src_keys: Vec<str> = []
+    let sk = src.keys_view()
+    for i in 0..sk.len() {
+        src_keys.push(sk[i].clone())
+    }
+    src_keys.sort()
+
+    for k in src_keys {
+        if src.get_view(k) is .Some(s_ent) {
+            let same = dst.get_view(k) is .Some(d_ent) && entries_match(s_ent, d_ent)
+            if !same {
+                ops.push(Op.Put(k.clone()))
+            }
+        }
+    }
+
+    ops
+}
+
+/// Streams one key from `src` to `dst`, retrying transient failures on BOTH get and put.
+pub fn transfer_key(
+    src: Store,
+    mut dst: Store,
+    key: str,
+    max_retries: u64,
+    base_backoff_ms: u64,
+    expected_blake3: Option<str> = Option.None,
+) -> Entry
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client, http.HostLookup, std.tasks.Tasks }
+    fails { SyncError }
+{
+    let attempt: u64 = 0u64
+    loop {
+        let res: Option<Entry> = try {
+            let stream = ByteStream.with_expected_blake3(Store.get(src, key)?, expected_blake3)
+            Option.Some(Store.put(mut dst, key, move stream)?)
+        } catch {
+            SyncError.Transient { detail } => {
+                if attempt >= max_retries {
+                    fail SyncError.Transient { detail: detail.clone() }
+                }
+                sleep_backoff(base_backoff_ms, attempt)?
+                attempt = attempt + 1u64
+                Option.None
+            }
+            _ => ?
+        }
+        if res is .Some(entry) {
+            return entry
+        }
+    }
+}
+
+/// Deletes one key from `dst`, retrying transient failures with backoff.
+pub fn delete_key(
+    mut dst: Store,
+    key: str,
+    max_retries: u64,
+    base_backoff_ms: u64,
+) -> ()
+    needs { std.sys.Fs, std.sys.Clock, http.Client, std.tasks.Tasks }
+    fails { SyncError }
+{
+    let attempt: u64 = 0u64
+    loop {
+        let done = try {
+            Store.delete(mut dst, key)?
+            true
+        } catch {
+            SyncError.Transient { detail } => {
+                if attempt >= max_retries {
+                    fail SyncError.Transient { detail: detail.clone() }
+                }
+                sleep_backoff(base_backoff_ms, attempt)?
+                attempt = attempt + 1u64
+                false
+            }
+            _ => ?
+        }
+        if done {
+            return ()
+        }
+    }
+}
+
+fn store_supports_parallel_writes(s: Store) -> bool {
+    match s {
+        .Local(_) | .Http(_) | .S3(_) => true,
+        .Mem(_) => false,
+    }
+}
+
+fn expected_blake3_for(src_map: Map<str, Entry>, key: str) -> Option<str> {
+    match src_map.get_view(key) {
+        .Some(e) if is_valid_blake3_hex(e.hash) => Option.Some(e.hash.clone()),
+        _ => Option.None,
+    }
+}
+
+fn execute_put_isolated(
+    src: Store,
+    dst_proto: Store,
+    key: str,
+    expected_blake3: Option<str>,
+    max_retries: u64,
+    base_backoff_ms: u64,
+) -> OpOutcome
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client, http.HostLookup, std.tasks.Tasks }
+    fails { SyncError }
+{
+    let dst = dst_proto.clone()
+    let written = transfer_key(src, mut dst, key, max_retries, base_backoff_ms, expected_blake3)?
+    let sz = written.size
+    OpOutcome { put: 1u64, bytes: sz, entry: move written }
+}
+
+/// Applies pre-planned ops and also returns the actual `Entry` values written by `Store.put`.
+fn apply_ops_with_written(
+    src: Store,
+    mut dst: Store,
+    src_map: Map<str, Entry>,
+    ops: Vec<Op>,
+    apply_opts: ApplyOptions,
+) -> (SyncReport, Vec<Entry>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client, http.HostLookup, std.tasks.Tasks }
+    fails { SyncError }
+{
+    let put_count: u64 = 0u64
+    let del_count: u64 = 0u64
+    let bytes: u64 = 0u64
+    let written_entries: Vec<Entry> = []
+
+    if apply_opts.dry_run {
+        for op in ops {
+            match op {
+                .Put(k) => {
+                    if src_map.get_view(k) is .Some(e) {
+                        bytes = bytes + e.size
+                    }
+                    put_count = put_count + 1u64
+                }
+                .Delete(_) => {
+                    del_count = del_count + 1u64
+                }
+            }
+        }
+        let skipped = if src_map.len() >= put_count { src_map.len() - put_count } else { 0u64 }
+        return (SyncReport { put: put_count, deleted: del_count, skipped, bytes }, written_entries)
+    }
+
+    let put_keys: Vec<str> = []
+    for op in ops {
+        match op {
+            .Delete(k) => {
+                delete_key(mut dst, k, apply_opts.max_retries, apply_opts.base_backoff_ms)?
+                del_count = del_count + 1u64
+            }
+            .Put(k) => {
+                put_keys.push(k.clone())
+            }
+        }
+    }
+
+    let use_parallel = apply_opts.concurrency > 1u64
+        && put_keys.len() > 1u64
+        && store_supports_parallel_writes(dst)
+
+    if use_parallel {
+        let limit = apply_opts.concurrency
+        let max_retries = apply_opts.max_retries
+        let base_ms = apply_opts.base_backoff_ms
+        let sem = std.sync.Semaphore.new(limit)
+
+        let results = std.tasks.par_map_dynamic<str, Result<OpOutcome, SyncError>>(
+            put_keys.view_of(),
+            1u64,
+            |k: str| -> Result<OpOutcome, SyncError> {
+                sem.acquire(1u64)
+                defer sem.release(1u64)
+                try execute_put_isolated(src, dst, k, expected_blake3_for(src_map, k), max_retries, base_ms)
+            },
+        )
+
+        let first_err: Option<SyncError> = Option.None
+        for r in move results {
+            match move r {
+                .Ok(out) => {
+                    put_count = put_count + out.put
+                    bytes = bytes + out.bytes
+                    written_entries.push(move out.entry)
+                }
+                .Err(e) => {
+                    if first_err is .None {
+                        first_err = Option.Some(move e)
+                    }
+                }
+            }
+        }
+        if move first_err is .Some(e) {
+            fail e
+        }
+    } else {
+        for k in put_keys {
+            let written = transfer_key(
+                src,
+                mut dst,
+                k,
+                apply_opts.max_retries,
+                apply_opts.base_backoff_ms,
+                expected_blake3_for(src_map, k),
+            )?
+            bytes = bytes + written.size
+            put_count = put_count + 1u64
+            written_entries.push(move written)
+        }
+    }
+
+    let skipped = if src_map.len() >= put_count { src_map.len() - put_count } else { 0u64 }
+    (SyncReport { put: put_count, deleted: del_count, skipped, bytes }, written_entries)
+}
+
+/// Applies pre-planned ops: runs Deletes first (for dir <-> file safety), then runs Puts
+/// with bounded concurrency (Local/Http/S3) or sequentially (MemStore).
+pub fn apply_ops(
+    src: Store,
+    mut dst: Store,
+    src_map: Map<str, Entry>,
+    ops: Vec<Op>,
+    apply_opts: ApplyOptions,
+) -> SyncReport
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client, http.HostLookup, std.tasks.Tasks }
+    fails { SyncError }
+{
+    let (rep, _) = apply_ops_with_written(src, mut dst, src_map, ops, apply_opts)?
+    rep
+}
+
+fn list_dst_with_caps(mut dst: Store) -> Vec<Entry>
+    needs { std.sys.Fs, std.sys.Clock, http.Client }
+    fails { SyncError }
+{
+    if dst is .Http(h) && h.compress {
+        let (entries, peer_zstd) = HttpStore.list_with_caps(h)?
+        if !peer_zstd {
+            let fallback_mode = if h.auto_chunked_for_zstd { UploadMode.Stream } else { h.upload_mode }
+            let updated = HttpStore {
+                base_url: h.base_url.clone(),
+                token: h.token.clone(),
+                upload_mode: fallback_mode,
+                chunk_size: h.chunk_size,
+                stream_timeout_ms: h.stream_timeout_ms,
+                compress: h.compress,
+                peer_zstd: false,
+                auto_chunked_for_zstd: h.auto_chunked_for_zstd,
+            }
+            dst = Store.Http(move updated)
+        }
+        return entries
+    }
+    Store.list(dst)?
+}
+
+/// Lists both stores, computes a pure plan, and applies it (or reports dry-run counts).
+pub fn sync_once(
+    src: Store,
+    mut dst: Store,
+    plan_opts: PlanOptions,
+    apply_opts: ApplyOptions,
+) -> (Vec<Op>, SyncReport)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client, http.HostLookup, std.tasks.Tasks }
+    fails { SyncError }
+{
+    let src_map = index_entries(Store.list(src)?)
+    let dst_map = index_entries(list_dst_with_caps(mut dst)?)
+    let ops = plan(src_map, dst_map, plan_opts)
+    let (report, written) = apply_ops_with_written(src, mut dst, src_map, ops, apply_opts)?
+    if !apply_opts.dry_run {
+        if dst is .Local(dst_l) && dst_l.cache_dir is .Some(_) {
+            let deleted_keys: Vec<str> = []
+            for op in ops {
+                if op is .Delete(k) {
+                    deleted_keys.push(k.clone())
+                }
+            }
+            LocalStore.record_written_cache(dst_l, written, deleted_keys)
+        }
+    }
+    (ops, report)
+}

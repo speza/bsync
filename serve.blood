@@ -1,0 +1,616 @@
+namespace bsync
+
+pub struct RelayConfig {
+    pub target: Store,
+    pub prefix: str = "",
+    pub staging_dir: str,
+    pub token: Option<str> = Option.None,
+    pub port: u16 = 8080u16,
+    pub bind_all: bool = false,
+    pub max_body_bytes: u64 = DEFAULT_MAX_HTTP_BODY,
+    pub max_upload_bytes: u64 = DEFAULT_MAX_UPLOAD_BYTES,
+}
+
+fn check_relay_auth(req: http.Request, expected: Option<str>) -> bool {
+    match expected {
+        .None => true,
+        .Some(tok) => {
+            let want = "Bearer ${tok}"
+            match req.header("Authorization") {
+                .Some(got) => std.crypto.ct_eq(got, want),
+                .None => false,
+            }
+        }
+    }
+}
+
+fn sync_err_to_response(e: SyncError) -> http.Response needs { std.sys.Stdio } {
+    match e {
+        .NotFound { .. } => http.Response.status(404u16),
+        .Auth { .. } => http.Response.status(401u16),
+        .ReadOnly => http.Response.status(405u16),
+        .TooLarge { .. } => http.Response.status(413u16),
+        .Transient { detail } => {
+            std.sys.Stdio.eprintln("bsync serve upstream error: ${detail}")
+            http.Response.text(503u16, "upstream storage unavailable\n")
+        }
+        .Io { detail } => http.Response.text(400u16, "${detail}\n"),
+    }
+}
+
+fn clean_prefix(p: str) -> str {
+    let cur = p.trim()
+    while cur.starts_with("/") {
+        cur = cur[1..cur.len()].clone()
+    }
+    while cur.ends_with("/") {
+        cur = cur[0..cur.len() - 1u64].clone()
+    }
+    cur
+}
+
+fn scoped_key(prefix: str, key: str) -> str fails { SyncError } {
+    let clean = validate_rel_key(key)?
+    let p = clean_prefix(prefix)
+    if p.is_empty() {
+        clean
+    } else {
+        let _ = validate_rel_key(p)?
+        "${p}/${clean}"
+    }
+}
+
+fn is_valid_upload_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64u64 {
+        return false
+    }
+    let bytes: [u8] = id
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= 97u8 && b <= 122u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 95u8
+            || b == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+fn staging_part_path(dir: str, id: str) -> str fails { SyncError } {
+    if !is_valid_upload_id(id) {
+        fail SyncError.Io { detail: "invalid upload id" }
+    }
+    std.path.join(dir, "${id}.part")
+}
+
+fn staging_key_path(dir: str, id: str) -> str fails { SyncError } {
+    if !is_valid_upload_id(id) {
+        fail SyncError.Io { detail: "invalid upload id" }
+    }
+    std.path.join(dir, "${id}.key")
+}
+
+fn cleanup_staging(part_path: str, key_path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(part_path)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Fs.remove(key_path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Bounded read of a stream into a Vec<u8> for HTTP GET responses (prevents OOM).
+fn read_stream_bounded(move s: ByteStream, max_bytes: u64) -> Vec<u8>
+    needs { std.sys.Fs, http.Client }
+    fails { SyncError }
+{
+    let stream = move s
+    defer ByteStream.close(move stream)
+    if stream.size is .Some(sz) && sz > max_bytes {
+        fail SyncError.TooLarge { limit: max_bytes }
+    }
+    let buf = std.bytes.Bytes.with_capacity(CHUNK_SIZE)
+    let out = std.bytes.Bytes.new()
+    loop {
+        let n = ByteStream.read_chunk(mut stream, mut buf)?
+        if n == 0u64 { break }
+        if out.len() + n > max_bytes {
+            fail SyncError.TooLarge { limit: max_bytes }
+        }
+        out.push_bytes(buf.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Idempotent offset write for chunked upload parts (`pwrite` loop via Fs.write_at).
+fn write_part_at(path: str, offset: u64, data: [u8], max_upload_bytes: u64) -> ()
+    needs { std.sys.Fs }
+    fails { SyncError }
+{
+    if offset > max_upload_bytes || data.len() > max_upload_bytes - offset {
+        fail SyncError.TooLarge { limit: max_upload_bytes }
+    }
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)? } catch {
+        e => if e.kind == std.sys.IoKind.NotFound {
+            fail SyncError.NotFound { key: path.clone() }
+        } else {
+            fail io_err(e)
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let written: u64 = 0u64
+    while written < data.len() {
+        let n = try {
+            std.sys.Fs.write_at(fd, offset + written, data[written..data.len()])?
+        } catch { e => fail io_err(e) }
+        if n == 0u64 {
+            fail SyncError.Io { detail: "short write_at in staging file" }
+        }
+        written = written + n
+    }
+}
+
+fn ensure_private_staging_dir(dir: str) -> ()
+    needs { std.sys.Fs }
+    fails { SyncError }
+{
+    let exists = try { std.sys.Fs.exists(dir)? } catch { e => fail io_err(e) }
+    if !exists {
+        try { std.sys.Fs.create_dir_mode(dir, 448u32)? } catch {
+            e => if e.kind != std.sys.IoKind.Exists { fail io_err(e) }
+        }
+    }
+}
+
+fn count_request_headers(req: http.Request, name_lower: str) -> u64 {
+    let sp = req.head.headers
+    let off = sp.off.to_u64()
+    let end = off + sp.len.to_u64()
+    let raw = req.rx.view_of()
+    if end > raw.len() || off >= end {
+        return 0u64
+    }
+    let hdr_text = std.text.from_utf8_lossy(raw[off..end])
+    let count: u64 = 0u64
+    for line in hdr_text.split("\n") {
+        let clean = line.trim()
+        if clean.is_empty() { continue }
+        let colon_opt: Option<u64> = try { Option.Some(clean.find(":")?) } catch { std.NotFound { .. } => Option.None }
+        if colon_opt is .Some(ci) {
+            let hname = std.text.ascii_lower_str(clean[0..ci].trim())
+            if hname == name_lower {
+                count = count + 1u64
+            }
+        }
+    }
+    count
+}
+
+fn decode_zstd_strict(raw: [u8], max_out: u64) -> Result<Vec<u8>, http.Response> {
+    let dec = std.compress.zstd.Decoder.with_options(
+        std.compress.zstd.DecodeOptions.strict_window(max_out, 8388608u64),
+    )
+    let out: Vec<u8> = []
+    try {
+        std.compress.zstd.Decoder.push(mut dec, raw, mut out)?
+        let _ = std.compress.zstd.Decoder.finish(move dec, mut out)?
+        Result.Ok(move out)
+    } catch {
+        std.compress.zstd.Error.OutputTooLarge | std.compress.zstd.Error.WindowTooLarge => {
+            Result.Err(http.Response.status(413u16))
+        }
+        std.compress.zstd.Error.BadMagic
+        | std.compress.zstd.Error.Corrupt
+        | std.compress.zstd.Error.UnsupportedDict
+        | std.compress.zstd.Error.DictMismatch
+        | std.compress.zstd.Error.ChecksumMismatch
+        | std.compress.zstd.Error.Truncated => {
+            Result.Err(http.Response.text(400u16, "invalid zstd request body\n"))
+        }
+    }
+}
+
+fn decode_request_body(req: http.Request, max_out: u64) -> Result<Vec<u8>, http.Response> {
+    if count_request_headers(req, "content-encoding") > 1u64 {
+        return Result.Err(http.Response.status(415u16))
+    }
+    match req.header("Content-Encoding") {
+        .None => Result.Ok(req.body_bytes().to_vec()),
+        .Some(raw_enc) => {
+            let enc = std.text.ascii_lower_str(raw_enc.trim())
+            if enc.is_empty() || enc == "identity" {
+                Result.Ok(req.body_bytes().to_vec())
+            } else if enc == "zstd" {
+                decode_zstd_strict(req.body_bytes(), max_out)
+            } else {
+                Result.Err(http.Response.status(415u16))
+            }
+        }
+    }
+}
+
+fn list_target_scoped(target: Store, pfx: str) -> Vec<Entry>
+    needs { std.sys.Fs, std.sys.Clock, http.Client }
+    fails { SyncError }
+{
+    if pfx.is_empty() {
+        return Store.list(target)?
+    }
+    // For LocalStore, walk ONLY the tenant's subdirectory instead of hashing all tenants
+    if target is .Local(l) {
+        let sub_root = LocalStore.confined_path(l, pfx)?
+        let sub_store = LocalStore {
+            root: sub_root,
+            respect_gitignore: l.respect_gitignore,
+            skip_unreadable: l.skip_unreadable,
+            cache_dir: l.cache_dir.clone(),
+        }
+        return LocalStore.list(sub_store)?
+    }
+    // For S3Store, scope ListObjectsV2 directly to the tenant prefix in S3
+    if target is .S3(s3) {
+        let sub_s3 = S3Store.with_subprefix(s3, pfx)?
+        return S3Store.list(sub_s3)?
+    }
+    let raw = Store.list(target)?
+    let want_pfx = "${pfx}/"
+    let filtered: Vec<Entry> = []
+    for e in move raw {
+        if e.key.starts_with(want_pfx) {
+            let stripped = e.key[want_pfx.len()..e.key.len()].clone()
+            filtered.push(Entry {
+                key: stripped,
+                size: e.size,
+                hash: e.hash,
+                mtime_ns: e.mtime_ns,
+                exec: e.exec,
+            })
+        }
+    }
+    filtered
+}
+
+/// Modular HTTP relay facade over ANY persistent backing Store + optional prefix isolation.
+/// Supports fast single-PUT (/v1/obj) and O(1)-RAM idempotent chunked uploads (/v1/uploads/*).
+pub layer RelayApp(cfg: RelayConfig): http.App needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.Client, http.HostLookup } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/healthz", 0u32)?
+        b.add(http.Method.Get, "/v1/list", 1u32)?
+        b.add(http.Method.Get, "/v1/obj", 2u32)?
+        b.add(http.Method.Put, "/v1/obj", 3u32)?
+        b.add(http.Method.Delete, "/v1/obj", 4u32)?
+        b.add(http.Method.Post, "/v1/uploads", 5u32)?
+        b.add(http.Method.Put, "/v1/uploads/part", 6u32)?
+        b.add(http.Method.Post, "/v1/uploads/commit", 7u32)?
+        b.add(http.Method.Delete, "/v1/uploads", 8u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) {
+            return answer
+        }
+        if req.route_id == 0u32 {
+            return http.Response.text(200u16, "ok\n")
+        }
+        if !check_relay_auth(req, cfg.token) {
+            return http.Response.status(401u16)
+        }
+
+        let target = cfg.target.clone()
+        let pfx = clean_prefix(cfg.prefix)
+
+        if req.route_id == 1u32 {
+            return try {
+                let entries = list_target_scoped(target, pfx)?
+                let resp = http.Response.json<Vec<Entry>>(200u16, entries)
+                resp.headers = "Accept-Encoding: zstd\r\n"
+                resp
+            } catch {
+                e => sync_err_to_response(e)
+            }
+        }
+
+        // Chunked upload: start session (binds upload id strictly to validated key)
+        if req.route_id == 5u32 {
+            let .Some(raw_key) = req.header("X-Bsync-Key") else {
+                return http.Response.text(400u16, "missing X-Bsync-Key header\n")
+            }
+            return try {
+                let key = percent_decode(raw_key)?
+                let skey = scoped_key(pfx, key)?
+                ensure_private_staging_dir(cfg.staging_dir)?
+                let (pid, nonce) = std.sys.Fs.temp_seed(key)
+                let id = "up_${pid}_${nonce}"
+                let part_path = staging_part_path(cfg.staging_dir, id)?
+                let key_path = staging_key_path(cfg.staging_dir, id)?
+                let fd = try { std.sys.Fs.open(part_path, std.sys.OpenHow.Truncate)? } catch { e => fail io_err(e) }
+                std.sys.Fs.close_quiet(move fd)
+                try { std.sys.write_text(key_path, skey)? } catch { e => fail io_err(e) }
+                http.Response.json<UploadSession>(200u16, UploadSession { id })
+            } catch {
+                e => sync_err_to_response(e)
+            }
+        }
+
+        // Chunked upload: abort abandoned session and delete staging files immediately
+        if req.route_id == 8u32 {
+            let .Some(id) = req.header("X-Bsync-Upload-Id") else {
+                return http.Response.text(400u16, "missing X-Bsync-Upload-Id header\n")
+            }
+            return try {
+                let part_path = staging_part_path(cfg.staging_dir, id)?
+                let key_path = staging_key_path(cfg.staging_dir, id)?
+                cleanup_staging(part_path, key_path)
+                http.Response.status(204u16)
+            } catch {
+                e => sync_err_to_response(e)
+            }
+        }
+
+        // Chunked upload: idempotent offset write straight to staging file (O(1) RAM)
+        if req.route_id == 6u32 {
+            let .Some(id) = req.header("X-Bsync-Upload-Id") else {
+                return http.Response.text(400u16, "missing X-Bsync-Upload-Id header\n")
+            }
+            let offset: u64 = match req.header("X-Bsync-Offset") {
+                .Some(raw) => try { std.num.parse_u64(raw.trim())? } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => return http.Response.text(400u16, "invalid X-Bsync-Offset\n")
+                },
+                .None => return http.Response.text(400u16, "missing X-Bsync-Offset header\n"),
+            }
+            // Validate session, existence, and offset BEFORE decompressing body (prevents pre-validation zstd DoS)
+            let part_path = match try staging_part_path(cfg.staging_dir, id) {
+                .Ok(p) => p,
+                .Err(e) => return sync_err_to_response(e),
+            }
+            let exists = match try std.sys.Fs.exists(part_path) {
+                .Ok(ex) => ex,
+                .Err(e) => return sync_err_to_response(io_err(e)),
+            }
+            if !exists {
+                return sync_err_to_response(SyncError.NotFound { key: id.clone() })
+            }
+            if offset > cfg.max_upload_bytes {
+                return http.Response.status(413u16)
+            }
+            let remaining = cfg.max_upload_bytes - offset
+            let max_part = if remaining < cfg.max_body_bytes { remaining } else { cfg.max_body_bytes }
+            let part_data = match decode_request_body(req, max_part) {
+                .Ok(b) => move b,
+                .Err(resp) => return resp,
+            }
+            return try {
+                write_part_at(part_path, offset, part_data.view_of(), cfg.max_upload_bytes)?
+                http.Response.status(200u16)
+            } catch {
+                e => sync_err_to_response(e)
+            }
+        }
+
+        // Chunked upload: verify key + BLAKE3 on staging file BEFORE touching live target
+        if req.route_id == 7u32 {
+            let .Some(id) = req.header("X-Bsync-Upload-Id") else {
+                return http.Response.text(400u16, "missing X-Bsync-Upload-Id header\n")
+            }
+            let .Some(raw_key) = req.header("X-Bsync-Key") else {
+                return http.Response.text(400u16, "missing X-Bsync-Key header\n")
+            }
+            let .Some(want_hash) = req.header("X-Bsync-Blake3") else {
+                return http.Response.text(400u16, "missing X-Bsync-Blake3 header\n")
+            }
+            let mtime_ns = parse_meta_mtime(req.header("X-Bsync-Mtime-Ns"))
+            let exec = parse_meta_exec(req.header("X-Bsync-Exec"))
+            return try {
+                let key = percent_decode(raw_key)?
+                let part_path = staging_part_path(cfg.staging_dir, id)?
+                let key_path = staging_key_path(cfg.staging_dir, id)?
+                defer cleanup_staging(part_path, key_path)
+
+                let skey = scoped_key(pfx, key)?
+                let saved_skey = try { std.sys.Fs.read_text(key_path)? } catch {
+                    std.sys.IoError { kind, .. } => if kind == std.sys.IoKind.NotFound {
+                        fail SyncError.NotFound { key: id.clone() }
+                    } else {
+                        fail SyncError.Io { detail: "failed to read upload session key" }
+                    }
+                    std.Malformed { .. } => fail SyncError.Io { detail: "corrupt upload session key" }
+                }
+                if saved_skey != skey {
+                    fail SyncError.Io { detail: "commit key does not match upload session" }
+                }
+
+                // Step 1: Verify staged BLAKE3 BEFORE mutating target (never corrupts/deletes live data)
+                let check_fd = try { std.sys.Fs.open(part_path, std.sys.OpenHow.Read)? } catch {
+                    e => if e.kind == std.sys.IoKind.NotFound {
+                        fail SyncError.NotFound { key: id.clone() }
+                    } else {
+                        fail io_err(e)
+                    }
+                }
+                let (_, staged_hash) = {
+                    defer std.sys.Fs.close_quiet(move check_fd)
+                    hash_fd(check_fd)?
+                }
+                if want_hash != staged_hash {
+                    fail SyncError.Io { detail: "blake3 mismatch on commit for ${key}" }
+                }
+
+                // Step 2: Stream verified staging file into backing Store in O(1) RAM
+                let fd = try { std.sys.Fs.open(part_path, std.sys.OpenHow.Read)? } catch { e => fail io_err(e) }
+                let size = try { std.sys.Fs.size(fd)? } catch {
+                    e => {
+                        std.sys.Fs.close_quiet(move fd)
+                        fail io_err(e)
+                    }
+                }
+                let pub_stream = ByteStream.with_meta(
+                    ByteStream.with_expected_blake3(
+                        ByteStream.from_file(move fd, size),
+                        Option.Some(staged_hash.clone()),
+                    ),
+                    mtime_ns,
+                    exec,
+                )
+                let entry = Store.put(mut target, skey, move pub_stream)?
+                http.Response.json<Entry>(200u16, Entry {
+                    key: key.clone(),
+                    size: entry.size,
+                    hash: entry.hash,
+                    mtime_ns: entry.mtime_ns,
+                    exec: entry.exec,
+                })
+            } catch {
+                e => sync_err_to_response(e)
+            }
+        }
+
+        let .Some(raw_key) = req.header("X-Bsync-Key") else {
+            return http.Response.text(400u16, "missing X-Bsync-Key header\n")
+        }
+
+        if req.route_id == 2u32 {
+            let wants_zstd = header_has_token(req.header("Accept-Encoding"), "zstd")
+            return try {
+                let key = percent_decode(raw_key)?
+                let skey = scoped_key(pfx, key)?
+                let stream = Store.get(target, skey)?
+                let mtime_ns = stream.mtime_ns
+                let exec = stream.exec
+                let data = read_stream_bounded(move stream, cfg.max_body_bytes)?
+                let (wire_data, is_zstd) = if wants_zstd {
+                    maybe_compress_zstd(data.view_of())
+                } else {
+                    (move data, false)
+                }
+                let hdrs = std.bytes.Bytes.new()
+                if is_zstd {
+                    hdrs.push_str("Content-Encoding: zstd\r\n")
+                }
+                if mtime_ns is .Some(ns) && ns != 0 {
+                    hdrs.push_str("X-Bsync-Mtime-Ns: ${ns}\r\n")
+                }
+                if exec is .Some(ex) {
+                    let flag = if ex { "1" } else { "0" }
+                    hdrs.push_str("X-Bsync-Exec: ${flag}\r\n")
+                }
+                let resp = http.Response.bytes(200u16, move wire_data)
+                resp.headers = std.text.from_utf8_lossy(hdrs.view_of())
+                resp
+            } catch {
+                e => sync_err_to_response(e)
+            }
+        }
+
+        if req.route_id == 3u32 {
+            let mtime_ns = parse_meta_mtime(req.header("X-Bsync-Mtime-Ns"))
+            let exec = parse_meta_exec(req.header("X-Bsync-Exec"))
+            let want_hash_opt = req.header("X-Bsync-Blake3")
+            // Validate key & scope BEFORE decompressing request body
+            let (key, skey) = match try {
+                let k = percent_decode(raw_key)?
+                let sk = scoped_key(pfx, k)?
+                (k, sk)
+            } {
+                .Ok(pair) => pair,
+                .Err(e) => return sync_err_to_response(e),
+            }
+            let body_vec = match decode_request_body(req, cfg.max_body_bytes) {
+                .Ok(b) => move b,
+                .Err(resp) => return resp,
+            }
+            return try {
+                let body_hash = blake3_hex(body_vec.view_of())
+                if want_hash_opt is .Some(want_hash) && want_hash != body_hash {
+                    fail SyncError.Io { detail: "blake3 mismatch on PUT for ${key}" }
+                }
+                let put_stream = ByteStream.with_meta(
+                    ByteStream.with_expected_blake3(
+                        ByteStream.from_bytes(move body_vec),
+                        Option.Some(body_hash),
+                    ),
+                    mtime_ns,
+                    exec,
+                )
+                let entry = Store.put(mut target, skey, move put_stream)?
+                http.Response.json<Entry>(200u16, Entry {
+                    key: key.clone(),
+                    size: entry.size,
+                    hash: entry.hash,
+                    mtime_ns: entry.mtime_ns,
+                    exec: entry.exec,
+                })
+            } catch {
+                e => sync_err_to_response(e)
+            }
+        }
+
+        if req.route_id == 4u32 {
+            return try {
+                let key = percent_decode(raw_key)?
+                let skey = scoped_key(pfx, key)?
+                Store.delete(mut target, skey)?
+                http.Response.status(204u16)
+            } catch {
+                e => sync_err_to_response(e)
+            }
+        }
+
+        http.Response.status(404u16)
+    }
+}
+
+pub fn serve_relay(cfg: RelayConfig) -> ()
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, http.Client, http.HostLookup }
+    fails { SyncError }
+{
+    if cfg.target is .Mem(_) {
+        fail SyncError.Io { detail: "serve_relay requires a persistent Store target (Local, Http, or S3)" }
+    }
+    if cfg.target is .Local(l) {
+        let abs_root = try { std.sys.Fs.resolve(l.root)? } catch { std.sys.IoError { .. } => std.path.normalize(l.root) }
+        let staging_parent = try { std.path.parent(cfg.staging_dir)? } catch { std.NotFound { .. } => "." }
+        let abs_parent = try { std.sys.Fs.resolve(staging_parent)? } catch { std.sys.IoError { .. } => std.path.normalize(staging_parent) }
+        let norm_stg = std.path.normalize(cfg.staging_dir)
+        let root_pfx = if abs_root.ends_with("/") { abs_root.clone() } else { "${abs_root}/" }
+        if abs_parent == abs_root || abs_parent.starts_with(root_pfx) || norm_stg == abs_root || norm_stg.starts_with(root_pfx) {
+            fail SyncError.Io { detail: "staging directory must be outside the served local root" }
+        }
+    }
+    let addr = if cfg.bind_all { http.ANY_ADDR } else { http.LOOPBACK }
+    let listener = try { http.listen_on(addr, cfg.port)? } catch { e => fail io_err(e) }
+    defer std.sys.Net.close_quiet(move listener)
+
+    let signals = try {
+        std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    } catch { e => fail io_err(e) }
+    defer {
+        let closed = try {
+            std.sys.Signals.close(move signals)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !closed {
+            std.sys.Stdio.eprintln("bsync serve: warning: failed to close signal watcher")
+        }
+    }
+
+    let host_label = if cfg.bind_all { "0.0.0.0" } else { "127.0.0.1" }
+    let pfx_note = if cfg.prefix.is_empty() { "" } else { " (prefix=${cfg.prefix})" }
+    std.sys.Stdio.eprintln("bsync serve: listening on http://${host_label}:${cfg.port}${pfx_note}")
+
+    let http_cfg = http.Config { max_body: cfg.max_body_bytes }
+    let serve_opts = http.ServeOptions { addr, config: http_cfg }
+
+    let staging_cleanup = cfg.staging_dir.clone()
+    defer {
+        let _ = try { std.sys.Fs.remove_tree(staging_cleanup)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    provide { RelayApp(cfg) } {
+        try {
+            http.serve_on_signals(listener, signals, serve_opts, { _ => http.TickAction.Continue })?
+        } catch {
+            std.sys.IoError { .. } => fail SyncError.Io { detail: "relay server io error" }
+            rc => fail SyncError.Io { detail: "relay route conflict: ${std.text.show(rc)}" }
+        }
+    }
+    std.sys.Stdio.eprintln("bsync serve: drained cleanly")
+}

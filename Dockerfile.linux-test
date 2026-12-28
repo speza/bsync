@@ -1,0 +1,48 @@
+# Reproducible Linux test & build environment for bsync (real Linux inotify + glibc + non-root chmod checks).
+# Usage: make test-linux
+FROM ubuntu:24.04
+
+ARG TARGETARCH
+ARG BLOOD_VERSION=0.0.25
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        clang \
+        curl \
+        git \
+        libc6-dev \
+        lld \
+        make \
+        python3 \
+        rsync \
+        time \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
+
+RUN set -eu; \
+    case "${TARGETARCH}" in \
+        amd64) ARCH="x86_64"; SHA="0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84" ;; \
+        arm64) ARCH="arm64";  SHA="68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249" ;; \
+        *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    TARBALL="blood-${BLOOD_VERSION}-linux-${ARCH}.tar.gz"; \
+    curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${TARBALL}" -o "/tmp/${TARBALL}"; \
+    echo "${SHA}  /tmp/${TARBALL}" | sha256sum -c -; \
+    mkdir -p /opt/blood; \
+    tar -xzf "/tmp/${TARBALL}" -C /opt/blood; \
+    rm -f "/tmp/${TARBALL}"; \
+    ln -s /opt/blood/blood /usr/local/bin/blood; \
+    blood --version
+
+RUN useradd -m -s /bin/bash bsync && mkdir -p /work && chown bsync:bsync /work
+WORKDIR /work
+COPY --chown=bsync:bsync . /work
+USER bsync
+
+# Pre-fetch Blood packages during image build; keep workspace store fresh on the container's writable layer
+RUN blood pkg fetch
+
+CMD ["make", "test-all"]

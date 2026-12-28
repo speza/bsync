@@ -1,0 +1,11 @@
+.blood/
+__pycache__/
+*.pyc
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/bsync

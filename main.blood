@@ -1,0 +1,359 @@
+namespace bsync
+
+fn usage() -> str {
+    "bsync — modular streaming file sync\n\nUsage:\n  bsync run   <src> <dst> [--delete] [--dry-run] [--checksum|-c] [--compress|-z] [--concurrency <n>] [--upload-mode stream|chunked] [--token <tok>]\n  bsync watch <src> <dst> [--delete] [--checksum|-c] [--compress|-z] [--coalesce-ms <ms>] [--concurrency <n>] [--upload-mode stream|chunked] [--token <tok>]\n  bsync serve <target> [--prefix <p>] [--port <port>] [--bind-all] [--token <tok>]\n\nEnv:\n  BSYNC_TOKEN            Bearer token (used when --token is omitted)\n  BSYNC_CACHE_DIR        Optional stat-cache directory (default: $$XDG_CACHE_HOME/bsync or $$HOME/.cache/bsync)\n  AWS_ACCESS_KEY_ID      S3 access key\n  AWS_SECRET_ACCESS_KEY  S3 secret key\n  AWS_SESSION_TOKEN      Optional S3 session token\n  AWS_REGION             S3 region (fallback: AWS_DEFAULT_REGION, default: us-east-1)\n  AWS_ENDPOINT_URL       Optional S3 endpoint (override: AWS_ENDPOINT_URL_S3)\n\nStores:\n  <path> | local://<path> | http://<host>:<port> | https://<host> | s3://<bucket>[/<prefix>]\n"
+}
+
+fn default_cache_dir() -> Option<str> needs { std.sys.Env } {
+    if env_non_empty("BSYNC_CACHE_DIR") is .Some(d) {
+        return Option.Some(d)
+    }
+    if env_non_empty("XDG_CACHE_HOME") is .Some(xdg) {
+        return Option.Some(std.path.join(xdg, "bsync"))
+    }
+    if env_non_empty("HOME") is .Some(home) {
+        return Option.Some(std.path.join(std.path.join(home, ".cache"), "bsync"))
+    }
+    Option.None
+}
+
+fn parse_local_root(uri: str) -> str fails { SyncError } {
+    let raw = if uri.starts_with("local://") {
+        uri[8..uri.len()].clone()
+    } else {
+        uri.clone()
+    }
+    if raw.trim().is_empty() {
+        fail SyncError.Io { detail: "empty local path URI: ${uri}" }
+    }
+    raw
+}
+
+priv fn parse_store(
+    uri: str,
+    token: Option<str>,
+    upload_mode: UploadMode,
+    compress: bool,
+    auto_chunked_for_zstd: bool,
+    cache_dir: Option<str>,
+    as_source: bool,
+) -> Store
+    needs { std.sys.Env }
+    fails { SyncError }
+{
+    if uri.starts_with("http://") || uri.starts_with("https://") {
+        let hs = HttpStore.with_mode(uri, token, upload_mode, compress)
+        hs.auto_chunked_for_zstd = auto_chunked_for_zstd
+        return Store.Http(move hs)
+    }
+    if uri.starts_with("s3://") {
+        return Store.S3(S3Store.from_uri(uri)?)
+    }
+    if uri.starts_with("gcs://") {
+        fail SyncError.Io { detail: "backend not wired yet for URI: $uri (local://, http(s)://, and s3:// are ready)" }
+    }
+    let root = parse_local_root(uri)?
+    let local = if as_source {
+        LocalStore.new_source(root)
+    } else {
+        LocalStore.new_target(root)
+    }
+    local.cache_dir = cache_dir.clone()
+    Store.Local(move local)
+}
+
+fn parse_upload_mode(raw: str) -> Option<UploadMode> needs { std.sys.Stdio } {
+    if raw == "stream" {
+        Option.Some(UploadMode.Stream)
+    } else if raw == "chunked" {
+        Option.Some(UploadMode.Chunked)
+    } else {
+        std.sys.Stdio.eprintln("invalid --upload-mode value: ${raw} (expected stream or chunked)")
+        Option.None
+    }
+}
+
+fn resolve_token(cli_token: Option<str>) -> Option<str> needs { std.sys.Env } {
+    match cli_token {
+        .Some(t) if !t.is_empty() => Option.Some(t.clone()),
+        .Some(_) => Option.None,
+        .None => env_non_empty("BSYNC_TOKEN"),
+    }
+}
+
+fn write_line(text: str) needs { std.sys.Stdio } {
+    let ok = try {
+        std.sys.Stdio.write_out(text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok {
+        std.sys.Stdio.eprintln("bsync: stdout write failed")
+    }
+}
+
+fn parse_u64_flag(flag: str, raw: str) -> Option<u64> needs { std.sys.Stdio } {
+    let parsed: Option<u64> = try {
+        Option.Some(std.num.parse_u64(raw)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option.None
+    }
+    if parsed is .None {
+        std.sys.Stdio.eprintln("invalid ${flag} value: ${raw}")
+    }
+    parsed
+}
+
+/// Keeps staging files strictly OUTSIDE any served local root with unguessable name.
+fn default_staging_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let tmp = env_non_empty("TMPDIR") ?? "/tmp"
+    let (pid, nonce) = std.sys.Fs.temp_seed("staging")
+    std.path.join(tmp, "bsync-staging-${pid}-${nonce}")
+}
+
+fn run_serve_cli(args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, http.Client, http.HostLookup }
+{
+    if args.len() < 2u64 {
+        write_line(usage())
+        return 2u8
+    }
+    let target_arg = args[1]
+    let port: u16 = 8080u16
+    let bind_all = false
+    let prefix = ""
+    let cli_token: Option<str> = Option.None
+
+    let i: u64 = 2u64
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--bind-all" {
+            bind_all = true
+        } else if flag == "--port" && i + 1u64 < args.len() {
+            i = i + 1u64
+            let .Some(p) = parse_u64_flag("--port", args[i]) else { return 2u8 }
+            if p == 0u64 || p > 65535u64 {
+                std.sys.Stdio.eprintln("--port out of range: ${p}")
+                return 2u8
+            }
+            port = p.to_u16()
+        } else if flag == "--prefix" && i + 1u64 < args.len() {
+            i = i + 1u64
+            prefix = args[i].clone()
+        } else if flag == "--token" && i + 1u64 < args.len() {
+            i = i + 1u64
+            cli_token = Option.Some(args[i].clone())
+        } else {
+            std.sys.Stdio.eprintln("unknown serve flag: $flag")
+            return 2u8
+        }
+        i = i + 1u64
+    }
+
+    let token = resolve_token(cli_token)
+    let staging = default_staging_dir()
+    let cache_dir = default_cache_dir()
+    try {
+        let target = parse_store(target_arg, token, UploadMode.Chunked, false, false, cache_dir, false)?
+        serve_relay(RelayConfig {
+            target,
+            prefix,
+            staging_dir: staging,
+            token,
+            port,
+            bind_all,
+            max_body_bytes: DEFAULT_MAX_HTTP_BODY,
+            max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
+        })?
+        0u8
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("bsync serve error: ${std.text.show(e)}")
+            1u8
+        }
+    }
+}
+
+fn run_cli(args: Vec<str>) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, http.Client, http.HostLookup, std.tasks.Tasks }
+{
+    if args.len() == 0u64 {
+        write_line(usage())
+        return 0u8
+    }
+
+    let cmd = args[0]
+    if cmd == "serve" {
+        return run_serve_cli(args)
+    }
+
+    if args.len() < 3u64 {
+        write_line(usage())
+        return 2u8
+    }
+
+    let src_arg = args[1]
+    let dst_arg = args[2]
+
+    let delete_extra = false
+    let dry_run = false
+    let force_checksum = false
+    let compress = false
+    let coalesce_ms: u64 = 200u64
+    let concurrency: u64 = 8u64
+    let explicit_upload_mode: Option<UploadMode> = Option.None
+    let cli_token: Option<str> = Option.None
+
+    let i: u64 = 3u64
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--delete" {
+            delete_extra = true
+        } else if flag == "--dry-run" {
+            dry_run = true
+        } else if flag == "--checksum" || flag == "-c" {
+            force_checksum = true
+        } else if flag == "--compress" || flag == "-z" {
+            compress = true
+        } else if flag == "--token" && i + 1u64 < args.len() {
+            i = i + 1u64
+            cli_token = Option.Some(args[i].clone())
+        } else if flag == "--upload-mode" && i + 1u64 < args.len() {
+            i = i + 1u64
+            let .Some(m) = parse_upload_mode(args[i]) else { return 2u8 }
+            explicit_upload_mode = Option.Some(m)
+        } else if flag == "--coalesce-ms" && i + 1u64 < args.len() {
+            i = i + 1u64
+            let .Some(ms) = parse_u64_flag("--coalesce-ms", args[i]) else { return 2u8 }
+            coalesce_ms = ms
+        } else if flag == "--concurrency" && i + 1u64 < args.len() {
+            i = i + 1u64
+            let .Some(n) = parse_u64_flag("--concurrency", args[i]) else { return 2u8 }
+            if n == 0u64 || n > 64u64 {
+                std.sys.Stdio.eprintln("--concurrency must be 1..64")
+                return 2u8
+            }
+            concurrency = n
+        } else {
+            std.sys.Stdio.eprintln("unknown flag: $flag")
+            return 2u8
+        }
+        i = i + 1u64
+    }
+
+    if compress && explicit_upload_mode == Option.Some(UploadMode.Stream) {
+        std.sys.Stdio.eprintln("--compress cannot be combined with --upload-mode stream; omit --upload-mode or use --upload-mode chunked")
+        return 2u8
+    }
+    let auto_chunked_for_zstd = compress && explicit_upload_mode is .None
+    let upload_mode = match explicit_upload_mode {
+        .Some(m) => m,
+        .None => if compress { UploadMode.Chunked } else { UploadMode.Stream },
+    }
+    let cache_dir: Option<str> = if force_checksum { Option.None } else { default_cache_dir() }
+    let token = resolve_token(cli_token)
+
+    if cmd == "run" {
+        let res = try {
+            let src = parse_store(src_arg, token, upload_mode, compress, auto_chunked_for_zstd, cache_dir, true)?
+            let dst = parse_store(dst_arg, token, upload_mode, compress, auto_chunked_for_zstd, cache_dir, false)?
+            let (ops, rep) = sync_once(
+                src,
+                mut dst,
+                PlanOptions { delete_extraneous: delete_extra },
+                ApplyOptions {
+                    dry_run,
+                    max_retries: 3u64,
+                    concurrency,
+                    base_backoff_ms: 100u64,
+                },
+            )?
+            if dry_run {
+                for op in ops {
+                    match op {
+                        .Put(k) => write_line("PUT    $k\n")
+                        .Delete(k) => write_line("DELETE $k\n")
+                    }
+                }
+            }
+            write_line("bsync: ${rep.put} put, ${rep.deleted} deleted, ${rep.skipped} skipped, ${rep.bytes} bytes\n")
+            0u8
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("bsync error: ${std.text.show(e)}")
+                1u8
+            }
+        }
+        return res
+    }
+
+    if cmd == "watch" {
+        if dry_run {
+            std.sys.Stdio.eprintln("--dry-run is not supported with `bsync watch`")
+            return 2u8
+        }
+        let res = try {
+            let local_src = parse_local_root(src_arg)?
+            let dst = parse_store(dst_arg, token, upload_mode, compress, auto_chunked_for_zstd, cache_dir, false)?
+            let _ = watch_local_to_store(
+                local_src,
+                mut dst,
+                WatchOptions {
+                    coalesce_ms,
+                    delete_extraneous: delete_extra,
+                    max_retries: 3u64,
+                    concurrency,
+                    base_backoff_ms: 100u64,
+                    poll_wait_ms: 250u64,
+                    retry_interval_ms: 2000u64,
+                    disable_cache: force_checksum,
+                },
+                cache_dir,
+            )?
+            0u8
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("bsync error: ${std.text.show(e)}")
+                1u8
+            }
+        }
+        return res
+    }
+
+    std.sys.Stdio.eprintln("unknown command: $cmd\n${usage()}")
+    2u8
+}
+
+pub fn main() -> u8 needs { std.os.Libc } {
+    let reactor_cfg = http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let wants_signal_mask = args.len() > 0u64 && (args[0] == "watch" || args[0] == "serve")
+        // On Linux, signalfd requires blocking SIGINT/SIGTERM BEFORE spawning worker threads
+        // (PoolTasks, http.Client.Reactor) so every thread inherits the blocked mask.
+        let sig_guard: Option<std.sys.SignalWatcher> = if wants_signal_mask {
+            try {
+                Option.Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+            } catch {
+                std.sys.IoError { .. } => Option.None
+            }
+        } else {
+            Option.None
+        }
+        defer {
+            if move sig_guard is .Some(w) {
+                let _ = try { std.sys.Signals.close(move w)?; true } catch { std.sys.IoError { .. } => false }
+            }
+        }
+        provide {
+            std.tasks.PoolTasks,
+            http.DnsLookup,
+            http.Client.Reactor(reactor_cfg),
+        } {
+            run_cli(args)
+        }
+    }
+}

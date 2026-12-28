@@ -1,0 +1,5 @@
+.git
+.blood
+__pycache__
+*.pyc
+/bsync

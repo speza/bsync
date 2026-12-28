@@ -1,0 +1,93 @@
+namespace bsync
+
+@derive(Copy)
+pub struct MemMeta {
+    pub mtime_ns: Option<i64> = Option.None,
+    pub exec: Option<bool> = Option.None,
+}
+
+/// In-memory Store backend with optional transient fault injection for tests.
+pub struct MemStore {
+    pub files: Map<str, Vec<u8>>,
+    pub meta: Map<str, MemMeta>,
+    pub fail_puts_remaining: u64 = 0u64,
+    pub read_only: bool = false,
+}
+
+pub fn MemStore.new() -> MemStore {
+    MemStore { files: Map.new(), meta: Map.new(), fail_puts_remaining: 0u64, read_only: false }
+}
+
+pub fn MemStore.list(m: MemStore) -> Vec<Entry> {
+    let entries: Vec<Entry> = []
+    let keys = m.files.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        if m.files.get_view(k) is .Some(v) {
+            let bytes = v.view_of()
+            let (mtime_ns, exec): (Option<i64>, Option<bool>) = match m.meta.get_view(k) {
+                .Some(mm) => (mm.mtime_ns, mm.exec),
+                .None => (Option.None, Option.None),
+            }
+            entries.push(Entry {
+                key: k,
+                size: bytes.len(),
+                hash: blake3_hex(bytes),
+                mtime_ns,
+                exec,
+            })
+        }
+    }
+    entries
+}
+
+pub fn MemStore.get(m: MemStore, key: str) -> ByteStream fails { SyncError } {
+    let data = try { m.files.get(key)? } catch {
+        std.NotFound { .. } => fail SyncError.NotFound { key: key.clone() }
+    }
+    let (mtime_ns, exec): (Option<i64>, Option<bool>) = match m.meta.get_view(key) {
+        .Some(mm) => (mm.mtime_ns, mm.exec),
+        .None => (Option.None, Option.None),
+    }
+    ByteStream.with_meta(ByteStream.from_bytes(move data), mtime_ns, exec)
+}
+
+pub fn MemStore.put(mut m: MemStore, key: str, move src: ByteStream) -> Entry
+    needs { std.sys.Fs, http.Client }
+    fails { SyncError }
+{
+    let stream = move src
+    defer ByteStream.close(move stream)
+
+    if m.read_only {
+        fail SyncError.ReadOnly
+    }
+    if m.fail_puts_remaining > 0u64 {
+        m.fail_puts_remaining = m.fail_puts_remaining - 1u64
+        fail SyncError.Transient { detail: "injected put failure" }
+    }
+
+    let mtime_ns = stream.mtime_ns
+    let exec = stream.exec
+
+    let hasher = std.hash.Blake3.new()
+    let buf = std.bytes.Bytes.with_capacity(CHUNK_SIZE)
+    let out = std.bytes.Bytes.new()
+    loop {
+        let n = ByteStream.read_chunk(mut stream, mut buf)?
+        if n == 0u64 { break }
+        let chunk = buf.view_of()
+        hasher.update(chunk)
+        out.push_bytes(chunk)
+    }
+    let size = out.len()
+    let hash = hex_of_32(hasher.finish())
+    m.files.insert(key.clone(), std.bytes.Bytes.into_vec(move out))
+    m.meta.insert(key.clone(), MemMeta { mtime_ns, exec })
+    Entry { key: key.clone(), size, hash, mtime_ns, exec }
+}
+
+pub fn MemStore.delete(mut m: MemStore, key: str) {
+    let _ = m.files.remove(key)
+    let _ = m.meta.remove(key)
+}

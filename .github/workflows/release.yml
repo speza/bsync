@@ -1,0 +1,126 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    env:
+      BLOOD_VERSION: "0.0.25"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            os: ubuntu-latest
+            blood_asset: blood-0.0.25-linux-x86_64.tar.gz
+            blood_sha256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            blood_asset: blood-0.0.25-linux-arm64.tar.gz
+            blood_sha256: 68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249
+          - target: macos-arm64
+            os: macos-latest
+            blood_asset: blood-0.0.25-macos-arm64.tar.gz
+            blood_sha256: d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang and lld (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        env:
+          BLOOD_ASSET: ${{ matrix.blood_asset }}
+          BLOOD_SHA256: ${{ matrix.blood_sha256 }}
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${BLOOD_ASSET}" -o "/tmp/${BLOOD_ASSET}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "${BLOOD_SHA256}  /tmp/${BLOOD_ASSET}" | sha256sum -c -
+          else
+            echo "${BLOOD_SHA256}  /tmp/${BLOOD_ASSET}" | shasum -a 256 -c -
+          fi
+          mkdir -p "$HOME/.blood/bin" "$HOME/.blood/opt"
+          tar -xzf "/tmp/${BLOOD_ASSET}" -C "$HOME/.blood/opt"
+          ln -sf "$HOME/.blood/opt/blood" "$HOME/.blood/bin/blood"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Fetch packages, verify, and build release binary
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          make check
+          make test
+          make build-release
+          ls -lh .blood/bin/bsync-release
+
+      - name: Smoke-test release binary
+        run: |
+          set -euo pipefail
+          smoke="$(mktemp -d)"
+          trap 'rm -rf "$smoke"' EXIT
+          mkdir -p "$smoke/src" "$smoke/dst"
+          printf 'hello bsync\n' > "$smoke/src/hello.txt"
+          .blood/bin/bsync-release run "$smoke/src" "$smoke/dst"
+          cmp -s "$smoke/src/hello.txt" "$smoke/dst/hello.txt"
+
+      - name: Package release archive
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          stage="$(mktemp -d)"
+          trap 'rm -rf "$stage"' EXIT
+          mkdir -p dist
+          cp .blood/bin/bsync-release "$stage/bsync"
+          chmod 0755 "$stage/bsync"
+          cp LICENSE README.md "$stage/"
+          COPYFILE_DISABLE=1 tar -czf "dist/bsync-${TARGET}.tar.gz" -C "$stage" bsync LICENSE README.md
+          ls -lh "dist/bsync-${TARGET}.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bsync-${{ matrix.target }}
+          path: dist/bsync-*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum bsync-*.tar.gz | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" \
+            dist/bsync-*.tar.gz \
+            dist/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "bsync $GITHUB_REF_NAME" \
+            --generate-notes

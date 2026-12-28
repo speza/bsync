@@ -1,0 +1,868 @@
+namespace bsync
+
+pub const UPLOAD_CHUNK_SIZE: u64 = 2097152
+pub const DEFAULT_STREAM_IO_TIMEOUT_MS: u64 = 30000
+
+@derive(Copy, Eq, Show)
+pub enum UploadMode {
+    /// Streams standard HTTP/1.1 PUT /v1/obj with exact Content-Length in 64 KiB chunks.
+    /// Compatible with standard streaming HTTP/1.1 receivers, reverse proxies, and load balancers.
+    Stream,
+    /// Uploads files larger than `chunk_size` in 2 MiB parts via /v1/uploads.
+    /// Keeps both guest and server RAM bounded to ~2 MiB and works through size-capped gateways.
+    Chunked,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct UploadSession {
+    pub id: str,
+}
+
+/// HTTP/Relay Store speaking the minimal bsync wire protocol:
+///   GET    /v1/list                     -> JSON Vec<Entry>
+///   GET    /v1/obj (X-Bsync-Key)        -> streaming application/octet-stream
+///   PUT    /v1/obj (X-Bsync-Key)        -> JSON Entry (<= chunk_size, or UploadMode.Stream)
+///   DELETE /v1/obj (X-Bsync-Key)        -> 204 No Content
+///   POST   /v1/uploads                  -> JSON UploadSession (UploadMode.Chunked)
+///   PUT    /v1/uploads/part             -> 200 OK (idempotent offset write)
+///   POST   /v1/uploads/commit           -> JSON Entry (verify BLAKE3 before publish)
+///   DELETE /v1/uploads                  -> 204 No Content (abort abandoned session)
+pub struct HttpStore {
+    pub base_url: str,
+    pub token: Option<str> = Option.None,
+    pub upload_mode: UploadMode = UploadMode.Stream,
+    pub chunk_size: u64 = UPLOAD_CHUNK_SIZE,
+    pub stream_timeout_ms: u64 = DEFAULT_STREAM_IO_TIMEOUT_MS,
+    pub compress: bool = false,
+    pub peer_zstd: bool = true,
+    pub auto_chunked_for_zstd: bool = false,
+}
+
+pub fn HttpStore.with_mode(
+    base_url: str,
+    token: Option<str>,
+    upload_mode: UploadMode,
+    compress: bool = false,
+) -> HttpStore {
+    HttpStore {
+        base_url: trim_trailing_slash(base_url),
+        token: token.clone(),
+        upload_mode,
+        chunk_size: UPLOAD_CHUNK_SIZE,
+        stream_timeout_ms: DEFAULT_STREAM_IO_TIMEOUT_MS,
+        compress,
+        peer_zstd: true,
+        auto_chunked_for_zstd: false,
+    }
+}
+
+fn http_client_err(e: http.ClientError) -> SyncError {
+    SyncError.Transient { detail: std.text.show(e) }
+}
+
+fn map_http_status(status: u16, key: str) -> SyncError {
+    if status == 401u16 || status == 403u16 {
+        SyncError.Auth { detail: "http ${status}" }
+    } else if status == 404u16 {
+        SyncError.NotFound { key: key.clone() }
+    } else if status == 405u16 {
+        SyncError.ReadOnly
+    } else if status == 413u16 {
+        SyncError.TooLarge { limit: DEFAULT_MAX_HTTP_BODY }
+    } else if status == 408u16 || status == 429u16 || status >= 500u16 {
+        SyncError.Transient { detail: "http ${status}" }
+    } else {
+        SyncError.Io { detail: "unexpected http status ${status}" }
+    }
+}
+
+fn validate_header_value(name: str, value: str) -> () fails { SyncError } {
+    let bytes: [u8] = value
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < 32u8 || b == 127u8 {
+            fail SyncError.Io { detail: "invalid control byte in ${name} header" }
+        }
+    }
+}
+
+/// Validates and percent-encodes `X-Bsync-Key` so leading/trailing spaces and `%` survive HTTP OWS trimming.
+pub fn encode_bsync_key(key: str) -> str fails { SyncError } {
+    validate_header_value("X-Bsync-Key", key)?
+    s3_uri_encode(key, false)
+}
+
+fn apply_auth(move req: http.ClientRequest, token: Option<str>) -> http.ClientRequest fails { SyncError } {
+    match token {
+        .Some(t) => try { req.with_bearer(t)? } catch {
+            e => fail SyncError.Io { detail: "invalid bearer token: ${std.text.show(e)}" }
+        },
+        .None => move req,
+    }
+}
+
+fn apply_header(move req: http.ClientRequest, name: str, val: str) -> http.ClientRequest fails { SyncError } {
+    try { req.with_header(name, val)? } catch {
+        e => fail SyncError.Io { detail: "invalid header ${name}: ${std.text.show(e)}" }
+    }
+}
+
+pub fn parse_meta_mtime(raw: Option<str>) -> Option<i64> {
+    match raw {
+        .Some(v) => try {
+            let ns = std.num.parse_i64(v.trim())?
+            if ns != 0 { Option.Some(ns) } else { Option.None }
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => Option.None
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn parse_meta_exec(raw: Option<str>) -> Option<bool> {
+    match raw {
+        .Some(v) => {
+            let s = std.text.ascii_lower_str(v.trim())
+            if s == "1" || s == "true" {
+                Option.Some(true)
+            } else if s == "0" || s == "false" {
+                Option.Some(false)
+            } else {
+                Option.None
+            }
+        }
+        .None => Option.None,
+    }
+}
+
+fn is_zero_qvalue(raw: str) -> bool {
+    let s = raw.trim()
+    if s.is_empty() {
+        return false
+    }
+    let bytes: [u8] = s
+    let saw_digit = false
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == 48u8 {
+            saw_digit = true
+        } else if b == 46u8 {
+            continue
+        } else {
+            return false
+        }
+    }
+    saw_digit
+}
+
+pub fn header_has_token(raw: Option<str>, want: str) -> bool {
+    let .Some(v) = raw else { return false }
+    let needle = std.text.ascii_lower_str(want)
+    for part in v.split(",") {
+        let tok = std.text.ascii_lower_str(part.trim())
+        // Strip optional ";q=..." parameters and honor RFC 9110 q=0 rejection
+        let semi_pos: Option<u64> = try { Option.Some(tok.find(";")?) } catch { std.NotFound { .. } => Option.None }
+        let (base, rejected) = match semi_pos {
+            .Some(idx) => {
+                let b = tok[0..idx].trim().clone()
+                let params = tok[idx + 1u64..tok.len()].clone()
+                let q_zero = false
+                for param in params.split(";") {
+                    let p = param.trim()
+                    if p.starts_with("q=") && is_zero_qvalue(p[2..p.len()].clone()) {
+                        q_zero = true
+                    }
+                }
+                (b, q_zero)
+            }
+            .None => (tok.clone(), false),
+        }
+        if base == needle && !rejected {
+            return true
+        }
+    }
+    false
+}
+
+/// Compresses `raw` with zstd only when >= 512 B and at least 10% smaller than raw.
+pub fn maybe_compress_zstd(raw: [u8]) -> (Vec<u8>, bool) {
+    if raw.len() < 512u64 {
+        return (raw.to_vec(), false)
+    }
+    let compressed = std.compress.zstd.compress(raw)
+    if compressed.len() * 10u64 < raw.len() * 9u64 {
+        (move compressed, true)
+    } else {
+        (raw.to_vec(), false)
+    }
+}
+
+fn apply_meta_headers(
+    move req: http.ClientRequest,
+    mtime_ns: Option<i64>,
+    exec: Option<bool>,
+) -> http.ClientRequest fails { SyncError } {
+    let r = move req
+    if mtime_ns is .Some(ns) && ns != 0 {
+        r = apply_header(move r, "X-Bsync-Mtime-Ns", "${ns}")?
+    }
+    if exec is .Some(ex) {
+        r = apply_header(move r, "X-Bsync-Exec", if ex { "1" } else { "0" })?
+    }
+    r
+}
+
+pub fn HttpStore.list_with_caps(h: HttpStore) -> (Vec<Entry>, bool)
+    needs { http.Client }
+    fails { SyncError }
+{
+    let req = apply_auth(http.ClientRequest.get("${h.base_url}/v1/list"), h.token)?
+    let resp = try { http.Client.execute(req)? } catch { e => fail http_client_err(e) }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail map_http_status(resp.status, "")
+    }
+    let supports_zstd = header_has_token(resp.header("Accept-Encoding"), "zstd")
+    let entries = try { resp.json<Vec<Entry>>()? } catch {
+        e => fail SyncError.Io { detail: "invalid /v1/list json: ${std.text.show(e)}" }
+    }
+    (move entries, supports_zstd)
+}
+
+pub fn HttpStore.list(h: HttpStore) -> Vec<Entry>
+    needs { http.Client }
+    fails { SyncError }
+{
+    let (entries, _) = HttpStore.list_with_caps(h)?
+    entries
+}
+
+@derive(Copy, Eq)
+enum WireEncodingPolicy {
+    Opaque,
+    RejectCompressed,
+    AllowZstd,
+}
+
+fn open_http_stream(
+    req: http.ClientRequest,
+    key: str,
+    enc_policy: WireEncodingPolicy,
+    mtime_hdr: str,
+    exec_hdr: str,
+) -> ByteStream
+    needs { http.Client }
+    fails { SyncError }
+{
+    let opened = try { http.Client.open(req)? } catch { e => fail http_client_err(e) }
+    if opened.status < 200u16 || opened.status >= 300u16 {
+        let status = opened.status
+        http.OpenedResponse.close_quiet(move opened)
+        fail map_http_status(status, key)
+    }
+    let mtime_ns = parse_meta_mtime(opened.header(mtime_hdr))
+    let exec = parse_meta_exec(opened.header(exec_hdr))
+    let is_zstd = match enc_policy {
+        .Opaque => false,
+        .RejectCompressed | .AllowZstd => match opened.header("Content-Encoding") {
+            .Some(v) => {
+                let norm = std.text.ascii_lower_str(v.trim())
+                if norm.is_empty() || norm == "identity" {
+                    false
+                } else if norm == "zstd" && enc_policy == WireEncodingPolicy.AllowZstd {
+                    true
+                } else {
+                    http.OpenedResponse.close_quiet(move opened)
+                    fail SyncError.Io { detail: "unsupported Content-Encoding on GET for ${key}: ${v}" }
+                }
+            }
+            .None => false,
+        },
+    }
+    let size_opt: Option<u64> = if is_zstd {
+        Option.None
+    } else {
+        match opened.header("Content-Length") {
+            .Some(raw) => try { Option.Some(std.num.parse_u64(raw.trim())?) } catch {
+                std.Malformed { .. } | std.Overflow { .. } => Option.None
+            },
+            .None => Option.None,
+        }
+    }
+    let (_, _, body) = http.OpenedResponse.into_parts(move opened)
+    let base = if is_zstd {
+        ByteStream.from_http_zstd(move body, DEFAULT_MAX_UPLOAD_BYTES)
+    } else {
+        ByteStream.from_http(move body, size_opt)
+    }
+    ByteStream.with_meta(move base, mtime_ns, exec)
+}
+
+pub fn HttpStore.get(h: HttpStore, key: str) -> ByteStream
+    needs { http.Client }
+    fails { SyncError }
+{
+    let req = apply_auth(http.ClientRequest.get("${h.base_url}/v1/obj"), h.token)?
+    let req = apply_header(move req, "X-Bsync-Key", encode_bsync_key(key)?)?
+    let req = if h.compress {
+        apply_header(move req, "Accept-Encoding", "zstd")?
+    } else {
+        move req
+    }
+    let policy = if h.compress { WireEncodingPolicy.AllowZstd } else { WireEncodingPolicy.RejectCompressed }
+    open_http_stream(req, key, policy, "X-Bsync-Mtime-Ns", "X-Bsync-Exec")?
+}
+
+fn find_header_end(raw: [u8], from: u64) -> Option<u64> {
+    if raw.len() < from + 4u64 {
+        return Option.None
+    }
+    let i = from
+    while i + 3u64 < raw.len() {
+        if raw[i] == 13u8 && raw[i + 1u64] == 10u8 && raw[i + 2u64] == 13u8 && raw[i + 3u64] == 10u8 {
+            return Option.Some(i + 4u64)
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+/// Parses ONLY the first HTTP status line (bytes before `\n`) so binary response bodies
+/// never trigger UTF-8 failures.
+pub fn parse_http_status_line(raw: [u8]) -> u16 fails { SyncError } {
+    if raw.len() == 0u64 {
+        fail SyncError.Transient { detail: "empty http response" }
+    }
+    let line_end = raw.len()
+    for i in 0..raw.len() {
+        if raw[i] == 10u8 {
+            line_end = i
+            break
+        }
+    }
+    let line = try { std.text.from_utf8_slice(raw[0..line_end])? } catch {
+        std.Malformed { .. } => fail SyncError.Transient { detail: "non-utf8 http status line" }
+    }
+    let parts = line.trim().split(" ")
+    if parts.len() < 2u64 {
+        fail SyncError.Transient { detail: "malformed status line: ${line}" }
+    }
+    let code = try { std.num.parse_u64(parts[1])? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail SyncError.Transient { detail: "bad status code: ${parts[1]}" }
+    }
+    if code < 100u64 || code > 599u64 {
+        fail SyncError.Transient { detail: "status out of range: ${code}" }
+    }
+    code.to_u16()
+}
+
+/// Parses the final non-1xx HTTP status code from a complete header block (requiring `\r\n\r\n`).
+/// Returns `Option.None` if more bytes are needed (either incomplete header or only 1xx interim so far).
+pub fn try_parse_final_http_status(raw: [u8]) -> Option<u16> fails { SyncError } {
+    let pos: u64 = 0u64
+    loop {
+        let .Some(end) = find_header_end(raw, pos) else {
+            return Option.None
+        }
+        let code = parse_http_status_line(raw[pos..end])?
+        if code >= 100u16 && code < 200u16 {
+            pos = end
+            continue
+        }
+        return Option.Some(code)
+    }
+}
+
+fn connect_first_addr(addrs: Vec<std.sys.SocketAddr>) -> std.os.Fd
+    needs { std.sys.Net }
+    fails { SyncError }
+{
+    let timeout = Option.Some(std.os.Timespec { sec: 10, nsec: 0 })
+    let last_err = "no addresses to connect"
+    for addr in addrs {
+        let res = try std.sys.Net.connect(addr, timeout)
+        match move res {
+            .Ok(fd) => return move fd,
+            .Err(e) => { last_err = std.text.show(e) }
+        }
+    }
+    fail SyncError.Transient { detail: "connect failed: ${last_err}" }
+}
+
+/// Waits until `fd` matches `interest` within `timeout_ms`. Returns `true` if the socket
+/// became readable (used during send to detect early 401/413 rejections without blocking).
+fn wait_fd_ready(
+    mut poller: std.sys.Poller,
+    fd: std.os.Fd,
+    interest: std.sys.Interest,
+    timeout_ms: u64,
+    what: str,
+) -> bool
+    needs { std.sys.Poll, std.sys.Clock }
+    fails { SyncError }
+{
+    let tok = std.sys.Token { raw: 1u64 }
+    let bfd = fd.borrow()
+    try { std.sys.Poll.modify_fd(mut poller, bfd, tok, interest)? } catch {
+        std.sys.IoError { .. } => {
+            try { std.sys.Poll.register_fd(mut poller, bfd, tok, interest)? } catch {
+                e => fail SyncError.Transient { detail: "poll register failed (${what}): ${std.text.show(e)}" }
+            }
+        }
+    }
+    let timer = std.time.Timer.start()
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    loop {
+        let elapsed = timer.elapsed_ms()
+        if elapsed >= timeout_ms {
+            fail SyncError.Transient { detail: "http stream timed out during ${what} after ${timeout_ms}ms" }
+        }
+        let rem_ns = (timeout_ms - elapsed) * 1000000u64
+        let n = try { std.sys.Poll.wait(mut poller, mut events, Option.Some(rem_ns))? } catch {
+            e => fail SyncError.Transient { detail: "poll wait failed (${what}): ${std.text.show(e)}" }
+        }
+        if n > 0u64 {
+            let has_write = false
+            let has_read = false
+            for ev in events {
+                if ev.writable { has_write = true }
+                if ev.readable || ev.hangup { has_read = true }
+            }
+            return has_read && !has_write
+        }
+    }
+}
+
+fn send_bytes_timeout(
+    mut poller: std.sys.Poller,
+    fd: std.os.Fd,
+    tx: std.bytes.Bytes,
+    timeout_ms: u64,
+    what: str,
+) -> Result<(), std.sys.IoError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { SyncError }
+{
+    let rw_interest = std.sys.Interest.of(std.sys.InterestFlag.Writable).with(std.sys.InterestFlag.Readable)
+    let sent: u64 = 0u64
+    let total = tx.len()
+    while sent < total {
+        let res = try std.sys.Net.send_from(fd, tx, sent)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    if wait_fd_ready(mut poller, fd, rw_interest, timeout_ms, what)? {
+                        return Result.Err(std.sys.IoError { kind: std.sys.IoKind.BrokenPipe, path: "" })
+                    }
+                } else {
+                    sent = sent + n
+                }
+            }
+            .Err(e) => if e.is_interrupted() {
+                continue
+            } else if e.kind == std.sys.IoKind.WouldBlock {
+                if wait_fd_ready(mut poller, fd, rw_interest, timeout_ms, what)? {
+                    return Result.Err(std.sys.IoError { kind: std.sys.IoKind.BrokenPipe, path: "" })
+                }
+            } else {
+                return Result.Err(e)
+            },
+        }
+    }
+    Result.Ok(())
+}
+
+fn recv_final_status_timeout(
+    mut poller: std.sys.Poller,
+    fd: std.os.Fd,
+    timeout_ms: u64,
+) -> u16
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { SyncError }
+{
+    let resp_buf = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        if try_parse_final_http_status(resp_buf.view_of())? is .Some(code) {
+            return code
+        }
+        if resp_buf.len() >= 16384u64 {
+            fail SyncError.Transient { detail: "http response headers exceeded 16 KiB" }
+        }
+        let res = try std.sys.Net.recv_upto(fd, mut resp_buf, 4096u64)
+        match res {
+            .Ok(0u64) => {
+                // EOF before receiving a complete non-1xx header block (\r\n\r\n)
+                fail SyncError.Transient { detail: "truncated http response (missing header terminator)" }
+            }
+            .Ok(_) => {}
+            .Err(e) => if e.is_interrupted() {
+                continue
+            } else if e.kind == std.sys.IoKind.WouldBlock {
+                let _ = wait_fd_ready(mut poller, fd, std.sys.Interest.of(std.sys.InterestFlag.Readable), timeout_ms, "response read")?
+            } else {
+                fail SyncError.Transient { detail: "recv response failed: ${std.text.show(e)}" }
+            },
+        }
+    }
+}
+
+fn try_map_early_http_rejection(
+    mut poller: std.sys.Poller,
+    fd: std.os.Fd,
+    key: str,
+    fallback_detail: str,
+) -> SyncError
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let early: Option<u16> = try {
+        Option.Some(recv_final_status_timeout(mut poller, fd, 500u64)?)
+    } catch {
+        SyncError.Transient { .. }
+        | SyncError.Auth { .. }
+        | SyncError.NotFound { .. }
+        | SyncError.ReadOnly
+        | SyncError.TooLarge { .. }
+        | SyncError.Io { .. } => Option.None
+    }
+    match early {
+        .Some(status) if status < 200u16 || status >= 300u16 => map_http_status(status, key),
+        _ => SyncError.Transient { detail: fallback_detail.clone() },
+    }
+}
+
+/// Streams a standard HTTP/1.1 PUT with exact Content-Length in 64 KiB chunks directly
+/// over std.sys.Net (O(1) RAM, bounded send/recv timeouts, compatible with standard streaming HTTP receivers).
+fn put_stream_http1(h: HttpStore, key: str, content_len: u64, mut stream: ByteStream) -> Entry
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client, http.HostLookup }
+    fails { SyncError }
+{
+    let encoded_key = encode_bsync_key(key)?
+    if h.token is .Some(t) {
+        validate_header_value("Authorization", t)?
+    }
+
+    let full_url = "${h.base_url}/v1/obj"
+    let parsed = try { http.parse_url(full_url)? } catch {
+        http.BadUrl { .. } => fail SyncError.Io { detail: "bad url: ${full_url}" }
+    }
+    if parsed.scheme == http.Scheme.Https {
+        fail SyncError.Io { detail: "streaming PUT over https:// is not wired yet; use --upload-mode chunked or terminate TLS on the relay/proxy" }
+    }
+    validate_header_value("Host", parsed.host)?
+    validate_header_value("Target", parsed.target)?
+
+    let addrs: Vec<std.sys.SocketAddr> = try {
+        [std.sys.SocketAddr.parse_ip(parsed.host, parsed.port)?]
+    } catch {
+        std.Malformed { .. } => {
+            let ips = try { http.HostLookup.resolve(parsed.host)? } catch {
+                e => fail SyncError.Transient { detail: "dns resolve failed for ${parsed.host}: ${std.text.show(e)}" }
+            }
+            try { std.sys.SocketAddr.from_dns(ips, parsed.port)? } catch {
+                std.Malformed { .. } => fail SyncError.Transient { detail: "invalid resolved ip for ${parsed.host}" }
+            }
+        }
+    }
+    if addrs.len() == 0u64 {
+        fail SyncError.Transient { detail: "no addresses resolved for ${parsed.host}" }
+    }
+
+    let fd = connect_first_addr(addrs)?
+    defer std.sys.Net.close_quiet(move fd)
+    try { std.sys.Net.set_nonblocking(fd, true)? } catch {
+        e => fail SyncError.Transient { detail: "set_nonblocking failed: ${std.text.show(e)}" }
+    }
+
+    let poller = try { std.sys.Poll.open()? } catch {
+        e => fail SyncError.Transient { detail: "poll open failed: ${std.text.show(e)}" }
+    }
+    defer {
+        let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    let io_timeout = if h.stream_timeout_ms == 0u64 { DEFAULT_STREAM_IO_TIMEOUT_MS } else { h.stream_timeout_ms }
+    let def_port = http.default_port(parsed.scheme)
+    let port = if parsed.port == 0u16 { def_port } else { parsed.port }
+    let host_hdr = if port != def_port { "${parsed.host}:${port}" } else { parsed.host.clone() }
+
+    let head = std.bytes.Bytes.new()
+    head.push_str("PUT ${parsed.target} HTTP/1.1\r\n")
+    head.push_str("Host: ${host_hdr}\r\n")
+    head.push_str("Content-Type: application/octet-stream\r\n")
+    head.push_str("Content-Length: ${content_len}\r\n")
+    head.push_str("X-Bsync-Key: ${encoded_key}\r\n")
+    if stream.mtime_ns is .Some(ns) && ns != 0 {
+        head.push_str("X-Bsync-Mtime-Ns: ${ns}\r\n")
+    }
+    if stream.exec is .Some(ex) {
+        let flag = if ex { "1" } else { "0" }
+        head.push_str("X-Bsync-Exec: ${flag}\r\n")
+    }
+    if h.token is .Some(t) {
+        head.push_str("Authorization: Bearer ${t}\r\n")
+    }
+    head.push_str("Connection: close\r\n\r\n")
+
+    if send_bytes_timeout(mut poller, fd, head, io_timeout, "request headers")? is .Err(e) {
+        fail try_map_early_http_rejection(mut poller, fd, key, "send headers failed: ${std.text.show(e)}")
+    }
+
+    let hasher = std.hash.Blake3.new()
+    let buf = std.bytes.Bytes.with_capacity(CHUNK_SIZE)
+    let total: u64 = 0u64
+    loop {
+        let n = ByteStream.read_chunk(mut stream, mut buf)?
+        if n == 0u64 { break }
+        if total + n > content_len {
+            fail SyncError.Transient { detail: "source grew past Content-Length during streaming PUT for ${key}" }
+        }
+        hasher.update(buf.view_of())
+        if send_bytes_timeout(mut poller, fd, buf, io_timeout, "request body")? is .Err(e) {
+            fail try_map_early_http_rejection(mut poller, fd, key, "send body chunk failed: ${std.text.show(e)}")
+        }
+        total = total + n
+    }
+    if total != content_len {
+        fail SyncError.Transient { detail: "source size changed during streaming PUT for ${key} (expected ${content_len}, sent ${total})" }
+    }
+
+    let status = recv_final_status_timeout(mut poller, fd, io_timeout)?
+    if status < 200u16 || status >= 300u16 {
+        fail map_http_status(status, key)
+    }
+
+    Entry {
+        key: key.clone(),
+        size: total,
+        hash: hex_of_32(hasher.finish()),
+        mtime_ns: stream.mtime_ns,
+        exec: stream.exec,
+    }
+}
+
+fn abort_chunked_upload(h: HttpStore, upload_id: str) needs { http.Client } {
+    let _ = try {
+        let req = apply_auth(http.ClientRequest.delete("${h.base_url}/v1/uploads"), h.token)?
+        let req = apply_header(move req, "X-Bsync-Upload-Id", upload_id)?
+        let _ = try { http.Client.execute(req)? } catch { e => fail http_client_err(e) }
+        true
+    } catch {
+        SyncError.Transient { .. }
+        | SyncError.Auth { .. }
+        | SyncError.NotFound { .. }
+        | SyncError.ReadOnly
+        | SyncError.TooLarge { .. }
+        | SyncError.Io { .. } => false
+    }
+}
+
+fn send_chunked_part_with_retries(
+    h: HttpStore,
+    session_id: str,
+    part_offset: u64,
+    part_bytes: [u8],
+    key: str,
+) -> ()
+    needs { http.Client, std.sys.Clock }
+    fails { SyncError }
+{
+    let (wire_bytes, is_zstd) = if h.compress && h.peer_zstd {
+        maybe_compress_zstd(part_bytes)
+    } else {
+        (part_bytes.to_vec(), false)
+    }
+
+    let attempt: u64 = 0u64
+    loop {
+        let res: Result<(), SyncError> = try {
+            let part_req = apply_auth(http.ClientRequest.put("${h.base_url}/v1/uploads/part"), h.token)?
+            let part_req = apply_header(move part_req, "X-Bsync-Upload-Id", session_id)?
+            let part_req = apply_header(move part_req, "X-Bsync-Offset", "${part_offset}")?
+            let part_req = apply_header(move part_req, "Content-Type", "application/octet-stream")?
+            let part_req = if is_zstd {
+                apply_header(move part_req, "Content-Encoding", "zstd")?
+            } else {
+                move part_req
+            }
+            part_req.body = http.ClientBody.Bytes { data: wire_bytes.clone() }
+            let part_resp = try { http.Client.execute(part_req)? } catch { e => fail http_client_err(e) }
+            if part_resp.status < 200u16 || part_resp.status >= 300u16 {
+                fail map_http_status(part_resp.status, key)
+            }
+            ()
+        }
+        match move res {
+            .Ok(_) => return (),
+            .Err(SyncError.Transient { detail }) => {
+                if attempt >= 3u64 {
+                    fail SyncError.Transient { detail: detail.clone() }
+                }
+                let delay = backoff_ms(100u64, attempt)
+                if delay > 0u64 {
+                    std.time.sleep(std.time.millis(delay.to_i64()))
+                }
+                attempt = attempt + 1u64
+            }
+            .Err(e) => fail e,
+        }
+    }
+}
+
+/// Uploads a stream in `h.chunk_size` (2 MiB) parts via /v1/uploads -> /part -> /commit.
+/// Retries individual parts idempotently using `X-Bsync-Offset` and aborts staging on failure.
+fn put_chunked(h: HttpStore, key: str, mut stream: ByteStream) -> Entry
+    needs { std.sys.Fs, std.sys.Clock, http.Client }
+    fails { SyncError }
+{
+    let encoded_key = encode_bsync_key(key)?
+    let start_req = apply_auth(http.ClientRequest.post("${h.base_url}/v1/uploads"), h.token)?
+    let start_req = apply_header(move start_req, "X-Bsync-Key", encoded_key)?
+    let start_resp = try { http.Client.execute(start_req)? } catch { e => fail http_client_err(e) }
+    if start_resp.status < 200u16 || start_resp.status >= 300u16 {
+        fail map_http_status(start_resp.status, key)
+    }
+    let session = try { start_resp.json<UploadSession>()? } catch {
+        e => fail SyncError.Io { detail: "invalid upload session json: ${std.text.show(e)}" }
+    }
+    errdefer abort_chunked_upload(h, session.id)
+
+    let hasher = std.hash.Blake3.new()
+    let read_buf = std.bytes.Bytes.with_capacity(CHUNK_SIZE)
+    let part_buf = std.bytes.Bytes.with_capacity(h.chunk_size)
+    let total: u64 = 0u64
+
+    loop {
+        let part_offset = total
+        part_buf.clear()
+        let eof = false
+        while part_buf.len() < h.chunk_size {
+            let room = h.chunk_size - part_buf.len()
+            let n = ByteStream.read_upto(mut stream, mut read_buf, room)?
+            if n == 0u64 {
+                eof = true
+                break
+            }
+            let chunk = read_buf.view_of()
+            hasher.update(chunk)
+            part_buf.push_bytes(chunk)
+            total = total + n
+        }
+
+        if part_buf.len() > 0u64 {
+            send_chunked_part_with_retries(h, session.id, part_offset, part_buf.view_of(), key)?
+        }
+
+        if eof { break }
+    }
+
+    let local_hash = hex_of_32(hasher.finish())
+    let commit_req = apply_auth(http.ClientRequest.post("${h.base_url}/v1/uploads/commit"), h.token)?
+    let commit_req = apply_header(move commit_req, "X-Bsync-Upload-Id", session.id)?
+    let commit_req = apply_header(move commit_req, "X-Bsync-Key", encoded_key)?
+    let commit_req = apply_header(move commit_req, "X-Bsync-Blake3", local_hash)?
+    let commit_req = apply_meta_headers(move commit_req, stream.mtime_ns, stream.exec)?
+    let commit_resp = try { http.Client.execute(commit_req)? } catch { e => fail http_client_err(e) }
+    if commit_resp.status < 200u16 || commit_resp.status >= 300u16 {
+        fail map_http_status(commit_resp.status, key)
+    }
+    try {
+        commit_resp.json<Entry>()?
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => Entry {
+            key: key.clone(),
+            size: total,
+            hash: local_hash,
+            mtime_ns: stream.mtime_ns,
+            exec: stream.exec,
+        }
+    }
+}
+
+/// Fast 1-RTT pooled PUT for known-small files (<= chunk_size).
+fn put_small(h: HttpStore, key: str, mut stream: ByteStream) -> Entry
+    needs { std.sys.Fs, http.Client }
+    fails { SyncError }
+{
+    let encoded_key = encode_bsync_key(key)?
+    let hasher = std.hash.Blake3.new()
+    let buf = std.bytes.Bytes.with_capacity(CHUNK_SIZE)
+    let out = std.bytes.Bytes.new()
+    loop {
+        let n = ByteStream.read_chunk(mut stream, mut buf)?
+        if n == 0u64 { break }
+        if out.len() + n > h.chunk_size {
+            fail SyncError.Io { detail: "stream grew past chunk_size in put_small for ${key}" }
+        }
+        let chunk = buf.view_of()
+        hasher.update(chunk)
+        out.push_bytes(chunk)
+    }
+    let size = out.len()
+    let local_hash = hex_of_32(hasher.finish())
+
+    let (wire_body, is_zstd) = if h.compress && h.peer_zstd {
+        maybe_compress_zstd(out.view_of())
+    } else {
+        (std.bytes.Bytes.into_vec(move out), false)
+    }
+
+    let req = apply_auth(http.ClientRequest.put("${h.base_url}/v1/obj"), h.token)?
+    let req = apply_header(move req, "X-Bsync-Key", encoded_key)?
+    let req = apply_header(move req, "Content-Type", "application/octet-stream")?
+    let req = apply_meta_headers(move req, stream.mtime_ns, stream.exec)?
+    let req = if is_zstd {
+        let r = apply_header(move req, "Content-Encoding", "zstd")?
+        apply_header(move r, "X-Bsync-Blake3", local_hash)?
+    } else {
+        move req
+    }
+    req.body = http.ClientBody.Bytes { data: move wire_body }
+
+    let resp = try { http.Client.execute(req)? } catch { e => fail http_client_err(e) }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail map_http_status(resp.status, key)
+    }
+    try {
+        resp.json<Entry>()?
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => Entry {
+            key: key.clone(),
+            size,
+            hash: local_hash,
+            mtime_ns: stream.mtime_ns,
+            exec: stream.exec,
+        }
+    }
+}
+
+pub fn HttpStore.put(h: HttpStore, key: str, move src: ByteStream) -> Entry
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client, http.HostLookup }
+    fails { SyncError }
+{
+    let stream = move src
+    defer ByteStream.close(move stream)
+
+    match stream.size {
+        .Some(sz) if sz <= h.chunk_size => put_small(h, key, mut stream)?,
+        .Some(sz) => match h.upload_mode {
+            .Stream => put_stream_http1(h, key, sz, mut stream)?,
+            .Chunked => put_chunked(h, key, mut stream)?,
+        },
+        .None => match h.upload_mode {
+            .Chunked => put_chunked(h, key, mut stream)?,
+            .Stream => fail SyncError.Io { detail: "unknown stream length requires --upload-mode chunked for ${key}" },
+        },
+    }
+}
+
+pub fn HttpStore.delete(h: HttpStore, key: str) -> ()
+    needs { http.Client }
+    fails { SyncError }
+{
+    let req = apply_auth(http.ClientRequest.delete("${h.base_url}/v1/obj"), h.token)?
+    let req = apply_header(move req, "X-Bsync-Key", encode_bsync_key(key)?)?
+    let resp = try { http.Client.execute(req)? } catch { e => fail http_client_err(e) }
+    if resp.status == 404u16 || (resp.status >= 200u16 && resp.status < 300u16) {
+        return ()
+    }
+    fail map_http_status(resp.status, key)
+}

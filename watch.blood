@@ -1,0 +1,373 @@
+namespace bsync
+
+@derive(Copy)
+pub struct WatchOptions {
+    pub coalesce_ms: u64 = 200u64,
+    pub delete_extraneous: bool = false,
+    pub max_retries: u64 = 3u64,
+    pub concurrency: u64 = 8u64,
+    pub base_backoff_ms: u64 = 100u64,
+    pub poll_wait_ms: u64 = 250u64,
+    pub retry_interval_ms: u64 = 2000u64,
+    pub disable_cache: bool = false,
+}
+
+pub fn rel_key_for_event(root: str, abs_path: str) -> Option<str> {
+    let norm_root = std.path.normalize(root)
+    let norm_path = std.path.normalize(abs_path)
+    if norm_path == norm_root {
+        return Option.None
+    }
+    let prefix = if norm_root.ends_with("/") { norm_root.clone() } else { "${norm_root}/" }
+    if !norm_path.starts_with(prefix) {
+        return Option.None
+    }
+    let rel = norm_path[prefix.len()..norm_path.len()].clone()
+    if rel.is_empty() || rel == ".git" || rel.starts_with(".git/") {
+        return Option.None
+    }
+    try {
+        Option.Some(validate_rel_key(rel)?)
+    } catch {
+        SyncError.Transient { .. }
+        | SyncError.Auth { .. }
+        | SyncError.NotFound { .. }
+        | SyncError.ReadOnly
+        | SyncError.TooLarge { .. }
+        | SyncError.Io { .. } => Option.None
+    }
+}
+
+fn sync_local_with_cache(
+    src_local: LocalStore,
+    mut dst: Store,
+    mut cache: StatCache,
+    plan_opts: PlanOptions,
+    apply_opts: ApplyOptions,
+    disable_cache: bool,
+) -> (Vec<Op>, SyncReport, Map<str, Entry>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client, http.HostLookup, std.tasks.Tasks }
+    fails { SyncError }
+{
+    if disable_cache {
+        cache = StatCache.new()
+    }
+    let src_entries = LocalStore.list_cached(src_local, mut cache)?
+    if !disable_cache {
+        StatCache.prune(mut cache, src_entries)
+    }
+    let src_map = index_entries(move src_entries)
+    let dst_map = index_entries(list_dst_with_caps(mut dst)?)
+    let ops = plan(src_map, dst_map, plan_opts)
+    let (rep, written) = apply_ops_with_written(Store.Local(src_local.clone()), mut dst, src_map, ops, apply_opts)?
+    let deleted_keys: Vec<str> = []
+    for op in ops {
+        if op is .Delete(k) {
+            let _ = dst_map.remove(k)
+            deleted_keys.push(k.clone())
+        }
+    }
+    if dst is .Local(dst_l) && dst_l.cache_dir is .Some(_) {
+        LocalStore.record_written_cache(dst_l, written, deleted_keys)
+    }
+    for e in move written {
+        dst_map.insert(e.key.clone(), move e)
+    }
+    (ops, rep, dst_map)
+}
+
+/// Syncs one dirty key in watch mode. Transient errors are queued in `retry_keys`;
+/// non-fatal per-file I/O errors (e.g. vanished temp file, unreadable mode) are logged
+/// without crashing the watcher daemon.
+fn sync_dirty_key(
+    src_local: LocalStore,
+    mut dst: Store,
+    mut dst_index: Map<str, Entry>,
+    mut cache: StatCache,
+    mut retry_keys: Set<str>,
+    key: str,
+    opts: WatchOptions,
+) -> SyncReport
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.Client, http.HostLookup, std.tasks.Tasks }
+{
+    let src_store = Store.Local(src_local.clone())
+    let res: Option<SyncReport> = try {
+        let current = if opts.disable_cache {
+            let fresh = StatCache.new()
+            LocalStore.stat_entry_cached(src_local, key, mut fresh)?
+        } else {
+            LocalStore.stat_entry_cached(src_local, key, mut cache)?
+        }
+        let rep = match current {
+            .Some(s_ent) => {
+                let same = dst_index.get_view(key) is .Some(d_ent) && entries_match(s_ent, d_ent)
+                if same {
+                    SyncReport { put: 0u64, deleted: 0u64, skipped: 1u64, bytes: 0u64 }
+                } else {
+                    let written = transfer_key(
+                        src_store,
+                        mut dst,
+                        key,
+                        opts.max_retries,
+                        opts.base_backoff_ms,
+                        Option.Some(s_ent.hash.clone()),
+                    )?
+                    let sz = written.size
+                    dst_index.insert(key.clone(), move written)
+                    SyncReport { put: 1u64, deleted: 0u64, skipped: 0u64, bytes: sz }
+                }
+            }
+            .None => {
+                if opts.delete_extraneous && dst_index.contains(key) {
+                    delete_key(mut dst, key, opts.max_retries, opts.base_backoff_ms)?
+                    let _ = dst_index.remove(key)
+                    SyncReport { put: 0u64, deleted: 1u64, skipped: 0u64, bytes: 0u64 }
+                } else {
+                    SyncReport { put: 0u64, deleted: 0u64, skipped: 1u64, bytes: 0u64 }
+                }
+            }
+        }
+        Option.Some(rep)
+    } catch {
+        SyncError.Transient { detail } => {
+            let _ = retry_keys.insert(key.clone())
+            std.sys.Stdio.eprintln("bsync: transient error on ${key} (queued for retry): ${detail}")
+            Option.None
+        }
+        e => {
+            let _ = retry_keys.remove(key)
+            std.sys.Stdio.eprintln("bsync: skipping ${key}: ${std.text.show(e)}")
+            Option.None
+        }
+    }
+
+    match res {
+        .Some(rep) => {
+            let _ = retry_keys.remove(key)
+            rep
+        }
+        .None => SyncReport { put: 0u64, deleted: 0u64, skipped: 0u64, bytes: 0u64 },
+    }
+}
+
+fn dst_has_subtree(dst_index: Map<str, Entry>, key: str) -> bool {
+    let pfx = "${key}/"
+    let keys = dst_index.keys_view()
+    for i in 0..keys.len() {
+        if keys[i].starts_with(pfx) {
+            return true
+        }
+    }
+    false
+}
+
+/// Watches a local directory continuously, coalescing bursts with pkg/watch,
+/// respecting .gitignore/.git, rescanning on moved-in dirs or overflows,
+/// and running a final flush on SIGTERM/SIGINT.
+pub fn watch_local_to_store(
+    src_root: str,
+    mut dst: Store,
+    opts: WatchOptions,
+    cache_dir: Option<str> = Option.None,
+) -> SyncReport
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, http.Client, http.HostLookup, std.tasks.Tasks }
+    fails { SyncError }
+{
+    let abs_root = try { std.sys.Fs.resolve(src_root)? } catch { e => fail io_err(e) }
+    let src_local = LocalStore.new_source(abs_root)
+    src_local.skip_unreadable = true
+    let plan_opts = PlanOptions { delete_extraneous: opts.delete_extraneous }
+    let apply_opts = ApplyOptions {
+        dry_run: false,
+        max_retries: opts.max_retries,
+        concurrency: opts.concurrency,
+        base_backoff_ms: opts.base_backoff_ms,
+    }
+
+    let total = SyncReport { put: 0u64, deleted: 0u64, skipped: 0u64, bytes: 0u64 }
+    let cache = if opts.disable_cache {
+        StatCache.new()
+    } else {
+        match cache_dir {
+            .Some(dir) => StatCache.load_disk(dir, abs_root),
+            .None => StatCache.new(),
+        }
+    }
+
+    let sigs = try {
+        std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    } catch { e => fail io_err(e) }
+    defer {
+        let closed = try {
+            std.sys.Signals.close(move sigs)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !closed {
+            std.sys.Stdio.eprintln("bsync: warning: failed to close signal watcher")
+        }
+    }
+
+    let (_, init_rep, dst_index) = sync_local_with_cache(src_local, mut dst, mut cache, plan_opts, apply_opts, opts.disable_cache)?
+    if !opts.disable_cache && cache_dir is .Some(dir) && cache.dirty {
+        StatCache.save_disk(cache, dir, abs_root)
+        cache.dirty = false
+    }
+    total.put = total.put + init_rep.put
+    total.deleted = total.deleted + init_rep.deleted
+    total.bytes = total.bytes + init_rep.bytes
+    let retry_keys: Set<str> = Set.new()
+    let pending_dir_rescan = false
+    let last_retry_ns = std.sys.Clock.now()
+
+    let cfg = watch.Config.new()
+    cfg.coalesce_ms = opts.coalesce_ms
+    cfg.gitignore = true
+    cfg.ignore = [".git"]
+
+    let w = try { watch.Watch.open(move cfg)? } catch { e => fail io_err(e) }
+    defer watch.Watch.close(move w)
+
+    let .Some(root_id) = w.attach(abs_root) else {
+        fail SyncError.Io { detail: "failed to attach filesystem watcher to ${abs_root}" }
+    }
+    std.sys.Stdio.eprintln("bsync: watching ${abs_root} (initial: ${init_rep.put} put, ${init_rep.deleted} deleted, ${init_rep.bytes} bytes)")
+
+    let events: Vec<watch.Event> = []
+    let overflows: Vec<watch.Overflow> = []
+
+    loop {
+        let got_sig = try { std.sys.Signals.try_recv(sigs)? } catch { e => fail io_err(e) }
+        if got_sig is .Some(_) {
+            let (_, final_rep, _) = sync_local_with_cache(src_local, mut dst, mut cache, plan_opts, apply_opts, opts.disable_cache)?
+            if !opts.disable_cache && cache_dir is .Some(dir) && cache.dirty {
+                StatCache.save_disk(cache, dir, abs_root)
+            }
+            total.put = total.put + final_rep.put
+            total.deleted = total.deleted + final_rep.deleted
+            total.bytes = total.bytes + final_rep.bytes
+            std.sys.Stdio.eprintln("bsync: shutdown flush complete (${final_rep.put} put, ${final_rep.deleted} deleted, cache hits=${cache.hits})")
+            break
+        }
+
+        events.clear()
+        let _ = try { w.next_batch(mut events, opts.poll_wait_ms)? } catch { e => fail io_err(e) }
+
+        overflows.clear()
+        let ov = w.take_overflow(mut overflows)
+        let run_rescan_now = false
+        if ov > 0u64 {
+            run_rescan_now = true
+            retry_keys = Set.new()
+        }
+
+        // Retry queued transient failures (and any failed dir rescan) at most once per retry_interval_ms
+        let now_ns = std.sys.Clock.now()
+        let retry_due = (retry_keys.len() > 0u64 || pending_dir_rescan)
+            && now_ns >= last_retry_ns + opts.retry_interval_ms * 1000000u64
+        if retry_due {
+            last_retry_ns = now_ns
+            if pending_dir_rescan {
+                run_rescan_now = true
+            }
+            let pending: Vec<str> = []
+            let items = retry_keys.items_view()
+            for idx in 0..items.len() {
+                pending.push(items[idx].clone())
+            }
+            for k in pending {
+                let r = sync_dirty_key(src_local, mut dst, mut dst_index, mut cache, mut retry_keys, k, opts)
+                total.put = total.put + r.put
+                total.deleted = total.deleted + r.deleted
+                total.skipped = total.skipped + r.skipped
+                total.bytes = total.bytes + r.bytes
+            }
+        }
+
+        let reload_watcher = false
+        for ev in events {
+            let .Some(key) = rel_key_for_event(abs_root, ev.path) else { continue }
+            let is_dir = try {
+                let exists = std.sys.Fs.exists(ev.path)?
+                exists && std.sys.Fs.lstat(ev.path)?.kind == std.sys.FileKind.Dir
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if w.is_ignored(root_id, key, is_dir) {
+                continue
+            }
+            let is_gitignore = key == ".gitignore" || key.ends_with("/.gitignore")
+            if is_gitignore {
+                reload_watcher = true
+                run_rescan_now = true
+                continue
+            }
+            if is_dir || dst_has_subtree(dst_index, key) {
+                run_rescan_now = true
+                continue
+            }
+            let r = sync_dirty_key(src_local, mut dst, mut dst_index, mut cache, mut retry_keys, key, opts)
+            total.put = total.put + r.put
+            total.deleted = total.deleted + r.deleted
+            total.skipped = total.skipped + r.skipped
+            total.bytes = total.bytes + r.bytes
+            if r.put > 0u64 || r.deleted > 0u64 {
+                std.sys.Stdio.eprintln("bsync: synced ${key} (${r.put} put, ${r.deleted} del, ${r.bytes} B)")
+            }
+        }
+
+        // Reopen watcher when .gitignore changes so live event filtering uses the updated ignore rules
+        if reload_watcher {
+            let fresh_cfg = watch.Config.new()
+            fresh_cfg.coalesce_ms = opts.coalesce_ms
+            fresh_cfg.gitignore = true
+            fresh_cfg.ignore = [".git"]
+            let reopened: Option<(watch.Watch, u32)> = try {
+                let nw = try { watch.Watch.open(move fresh_cfg)? } catch { e => fail io_err(e) }
+                let .Some(nrid) = nw.attach(abs_root) else {
+                    watch.Watch.close(move nw)
+                    fail SyncError.Io { detail: "failed to re-attach watcher to ${abs_root}" }
+                }
+                Option.Some((move nw, nrid))
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("bsync: watcher reload error: ${std.text.show(e)}")
+                    Option.None
+                }
+            }
+            if move reopened is .Some((nw, nrid)) {
+                let old_w = std.mem.replace(mut w, move nw)
+                watch.Watch.close(move old_w)
+                root_id = nrid
+            }
+        }
+
+        // Moved-in/out/replaced dirs, .gitignore edits, overflows, and retried rescans
+        if run_rescan_now {
+            let dir_opt: Option<(SyncReport, Map<str, Entry>)> = try {
+                let (_, dir_rep, fresh_dst) = sync_local_with_cache(src_local, mut dst, mut cache, plan_opts, apply_opts, opts.disable_cache)?
+                Option.Some((dir_rep, fresh_dst))
+            } catch {
+                e => {
+                    pending_dir_rescan = true
+                    last_retry_ns = std.sys.Clock.now()
+                    std.sys.Stdio.eprintln("bsync: dir rescan error (will retry): ${std.text.show(e)}")
+                    Option.None
+                }
+            }
+            if move dir_opt is .Some((dir_rep, fresh_dst)) {
+                pending_dir_rescan = false
+                total.put = total.put + dir_rep.put
+                total.deleted = total.deleted + dir_rep.deleted
+                total.bytes = total.bytes + dir_rep.bytes
+                dst_index = move fresh_dst
+                if dir_rep.put > 0u64 || dir_rep.deleted > 0u64 {
+                    std.sys.Stdio.eprintln("bsync: dir rescan (${dir_rep.put} put, ${dir_rep.deleted} del, ${dir_rep.bytes} B)")
+                }
+            }
+        }
+    }
+
+    total
+}

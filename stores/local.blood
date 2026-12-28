@@ -1,0 +1,625 @@
+namespace bsync
+
+@derive(Eq, Show, std.Json)
+pub struct CachedHash {
+    pub len: u64,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64 = 0,
+    pub dev: u64 = 0u64,
+    pub inode: u64,
+    pub inode_hi: u64 = 0u64,
+    pub mode: u16 = 0u16,
+    pub hash: str,
+}
+
+@derive(std.Json)
+struct PersistedStatCache {
+    pub version: u32 = 1u32,
+    pub saved_at_ns: i64 = 0,
+    pub entries: Map<str, CachedHash>,
+}
+
+/// (mtime, ctime, size, dev, inode, mode) -> BLAKE3 cache for LocalStore rescans.
+/// Only caches entries with non-zero OS mtime & inode so virtual filesystems never stale-hit.
+pub struct StatCache {
+    pub entries: Map<str, CachedHash>,
+    pub saved_at_ns: i64 = 0,
+    pub hits: u64 = 0u64,
+    pub misses: u64 = 0u64,
+    pub dirty: bool = false,
+}
+
+pub fn StatCache.new() -> StatCache {
+    StatCache { entries: Map.new(), saved_at_ns: 0, hits: 0u64, misses: 0u64, dirty: false }
+}
+
+pub const MAX_STAT_CACHE_BYTES: u64 = 33554432u64
+
+fn stat_meta(st: std.sys.Stat) -> (Option<i64>, Option<bool>) {
+    let mtime_ns: Option<i64> = if st.modified.ns != 0 { Option.Some(st.modified.ns) } else { Option.None }
+    let exec: Option<bool> = if st.mode != 0u16 { Option.Some((st.mode & 73u16) != 0u16) } else { Option.None }
+    (mtime_ns, exec)
+}
+
+pub fn is_racy_coarse_timestamp(mtime_ns: i64, ctime_ns: i64, saved_at_ns: i64) -> bool {
+    // Guard bounds before +/- 2s window so arbitrary i64 values can never overflow
+    if saved_at_ns <= 2000000000 || saved_at_ns >= 9223372034854775807 {
+        return false
+    }
+    let coarse = (mtime_ns % 1000000000 == 0) && (ctime_ns % 1000000000 == 0)
+    if !coarse {
+        return false
+    }
+    mtime_ns >= saved_at_ns - 2000000000 && mtime_ns <= saved_at_ns + 2000000000
+}
+
+fn cache_dir_inside_root(cache_dir: str, root: str) -> bool needs { std.sys.Fs } {
+    let canon_root = try { std.sys.Fs.resolve(root)? } catch {
+        std.sys.IoError { .. } => std.path.normalize(root)
+    }
+    let canon_cache = try { std.sys.Fs.resolve(cache_dir)? } catch {
+        std.sys.IoError { .. } => std.path.normalize(cache_dir)
+    }
+    if canon_cache == canon_root {
+        return true
+    }
+    let pfx = if canon_root.ends_with("/") { canon_root.clone() } else { "${canon_root}/" }
+    canon_cache.starts_with(pfx)
+}
+
+fn stat_cache_file_path(cache_dir: str, root: str) -> str needs { std.sys.Fs } {
+    let canon = try { std.sys.Fs.resolve(root)? } catch {
+        std.sys.IoError { .. } => std.path.normalize(root)
+    }
+    let root_hash = blake3_hex(std.bytes.of_str(canon).view_of())
+    let tag = root_hash[0..16u64]
+    std.path.join(cache_dir, "stat-${tag}.json")
+}
+
+pub fn StatCache.prune(mut cache: StatCache, entries: Vec<Entry>) {
+    let live_keys: Set<str> = Set.new()
+    for e in entries {
+        let _ = live_keys.insert(e.key.clone())
+    }
+    let stale: Vec<str> = []
+    let cached_keys = cache.entries.keys_view()
+    for i in 0..cached_keys.len() {
+        if !live_keys.contains(cached_keys[i]) {
+            stale.push(cached_keys[i].clone())
+        }
+    }
+    for k in stale {
+        let _ = cache.entries.remove(k)
+        cache.dirty = true
+    }
+}
+
+pub fn StatCache.load_disk(cache_dir: str, root: str) -> StatCache needs { std.sys.Fs } {
+    if cache_dir_inside_root(cache_dir, root) {
+        return StatCache.new()
+    }
+    let path = stat_cache_file_path(cache_dir, root)
+    let loaded: Option<PersistedStatCache> = try {
+        // O_NONBLOCK | O_NOFOLLOW + regular-file check + hard size cap: immune to symlinks, FIFOs, and OOM
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_STAT_CACHE_BYTES)?
+        let text = std.text.from_utf8_slice(raw.view_of())?
+        let parsed = std.json.decode<PersistedStatCache>(text)?
+        if parsed.version == 1u32 {
+            Option.Some(move parsed)
+        } else {
+            Option.None
+        }
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => Option.None
+    }
+    match move loaded {
+        .Some(p) => StatCache {
+            entries: move p.entries,
+            saved_at_ns: p.saved_at_ns,
+            hits: 0u64,
+            misses: 0u64,
+            dirty: false,
+        },
+        .None => StatCache.new(),
+    }
+}
+
+pub fn StatCache.save_disk(cache: StatCache, cache_dir: str, root: str) needs { std.sys.Fs, std.sys.Clock } {
+    if cache_dir_inside_root(cache_dir, root) {
+        return ()
+    }
+    let path = stat_cache_file_path(cache_dir, root)
+    let _ = try {
+        let dir_exists = std.sys.Fs.exists(cache_dir)?
+        if !dir_exists {
+            let parent_opt: Option<str> = try { Option.Some(std.path.parent(cache_dir)?) } catch {
+                std.NotFound { .. } => Option.None
+            }
+            if parent_opt is .Some(parent) && !parent.is_empty() {
+                std.sys.Fs.make_dir_all(parent)?
+            }
+            try { std.sys.Fs.create_dir_mode(cache_dir, 448u32)? } catch {
+                e => if e.kind != std.sys.IoKind.Exists { fail e }
+            }
+        }
+        let now_ns = std.sys.Clock.wall().ns
+        let payload = std.json.encode<PersistedStatCache>(PersistedStatCache {
+            version: 1u32,
+            saved_at_ns: now_ns,
+            entries: cache.entries.clone(),
+        })
+        let (pid, nonce) = std.sys.Fs.temp_seed("statcache")
+        let tmp_path = "${path}.tmp.${pid}.${nonce}"
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp_path), std.sys.OpenHow.Truncate, 384u32)?
+        let wrote = try {
+            std.sys.Fs.write_all(fd, std.bytes.of_str(payload).view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        std.sys.Fs.close_quiet(move fd)
+        if wrote {
+            try {
+                std.sys.Fs.rename(tmp_path, path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => {
+                    let _ = try { std.sys.Fs.remove(tmp_path)?; true } catch { std.sys.IoError { .. } => false }
+                    false
+                }
+            }
+        } else {
+            let _ = try { std.sys.Fs.remove(tmp_path)?; true } catch { std.sys.IoError { .. } => false }
+            false
+        }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Local filesystem Store:
+/// - `respect_gitignore: true` for workspace sources; `false` for targets/relays
+/// - Streams 64 KiB chunks on get()/put() and publishes writes atomically
+/// - Confines all resolved paths strictly inside `root` (blocks symlink escapes)
+/// - Preserves executable permission bit and modification time on put()
+pub struct LocalStore {
+    pub root: str,
+    pub respect_gitignore: bool = true,
+    pub skip_unreadable: bool = false,
+    pub cache_dir: Option<str> = Option.None,
+}
+
+pub fn LocalStore.new_source(root: str) -> LocalStore {
+    LocalStore { root: std.path.normalize(root), respect_gitignore: true, skip_unreadable: false, cache_dir: Option.None }
+}
+
+pub fn LocalStore.new_target(root: str) -> LocalStore {
+    LocalStore { root: std.path.normalize(root), respect_gitignore: false, skip_unreadable: false, cache_dir: Option.None }
+}
+
+pub fn is_internal_temp_name(name: str) -> bool {
+    name.starts_with(".bsync.tmp.") || name == ".bsync-staging" || name.starts_with("bsync-staging-")
+}
+
+pub fn validate_rel_key(key: str) -> str fails { SyncError } {
+    if key.is_empty() || key.starts_with("/") || key.contains("\\") {
+        fail SyncError.Io { detail: "unsafe relative key" }
+    }
+    let bytes: [u8] = key
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < 32u8 || b == 127u8 {
+            fail SyncError.Io { detail: "control character in relative key" }
+        }
+    }
+    let parts = key.split("/")
+    for part in parts {
+        if part.is_empty() || part == "." || part == ".." || is_internal_temp_name(part) {
+            fail SyncError.Io { detail: "unsafe relative key segment" }
+        }
+    }
+    key.clone()
+}
+
+/// Resolves `key` under `l.root` and verifies no symlink ancestor or leaf escapes `l.root`.
+pub fn LocalStore.confined_path(l: LocalStore, key: str) -> str
+    needs { std.sys.Fs }
+    fails { SyncError }
+{
+    let clean = validate_rel_key(key)?
+    let canon_root = try { std.sys.Fs.resolve(l.root)? } catch {
+        std.sys.IoError { .. } => std.path.normalize(l.root)
+    }
+    let root_prefix = if canon_root.ends_with("/") { canon_root.clone() } else { "${canon_root}/" }
+    let joined = std.path.join(canon_root, clean)
+
+    // Walk every existing prefix component with lstat to reject symlinks even when target is missing
+    let parts = clean.split("/")
+    let cur = canon_root.clone()
+    for part in parts {
+        cur = std.path.join(cur, part)
+        let exists = try { std.sys.Fs.exists(cur)? } catch { e => fail io_err(e) }
+        if exists {
+            let st = try { std.sys.Fs.lstat(cur)? } catch { e => fail io_err(e) }
+            if st.kind == std.sys.FileKind.Symlink {
+                fail SyncError.Io { detail: "symlink refused inside store root" }
+            }
+        }
+    }
+
+    let resolved = try { std.sys.Fs.resolve(joined)? } catch {
+        std.sys.IoError { .. } => joined.clone()
+    }
+    if !resolved.starts_with(root_prefix) {
+        fail SyncError.Io { detail: "path escapes store root" }
+    }
+    resolved
+}
+
+fn hash_local_with_cache(l: LocalStore, key: str, path: str, mut cache: StatCache) -> Entry
+    needs { std.sys.Fs }
+    fails { SyncError }
+{
+    let st = try { std.sys.Fs.lstat(path)? } catch { e => fail io_err(e) }
+    if st.kind != std.sys.FileKind.File {
+        fail SyncError.NotFound { key: key.clone() }
+    }
+    let (mtime_ns, exec) = stat_meta(st)
+    let cacheable = st.modified.ns != 0 && st.inode != 0u64
+    if cacheable && !is_racy_coarse_timestamp(st.modified.ns, st.changed.ns, cache.saved_at_ns) {
+        if cache.entries.get_view(key) is .Some(c) {
+            if c.len == st.len
+                && c.mtime_ns == st.modified.ns
+                && c.ctime_ns == st.changed.ns
+                && c.dev == st.dev
+                && c.inode == st.inode
+                && c.inode_hi == st.inode_hi
+                && c.mode == st.mode
+                && is_valid_blake3_hex(c.hash)
+            {
+                cache.hits = cache.hits + 1u64
+                return Entry { key: key.clone(), size: c.len, hash: c.hash.clone(), mtime_ns, exec }
+            }
+        }
+    }
+    cache.misses = cache.misses + 1u64
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch {
+        e => if e.kind == std.sys.IoKind.NotFound {
+            fail SyncError.NotFound { key: key.clone() }
+        } else {
+            fail io_err(e)
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let (size, hash) = hash_fd(fd)?
+    if cacheable {
+        cache.entries.insert(key.clone(), CachedHash {
+            len: size,
+            mtime_ns: st.modified.ns,
+            ctime_ns: st.changed.ns,
+            dev: st.dev,
+            inode: st.inode,
+            inode_hi: st.inode_hi,
+            mode: st.mode,
+            hash: hash.clone(),
+        })
+        cache.dirty = true
+    }
+    Entry { key: key.clone(), size, hash, mtime_ns, exec }
+}
+
+fn has_internal_temp_segment(rel: str) -> bool {
+    for part in rel.split("/") {
+        if is_internal_temp_name(part) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn LocalStore.list_cached(l: LocalStore, mut cache: StatCache) -> Vec<Entry>
+    needs { std.sys.Fs }
+    fails { SyncError }
+{
+    let exists = try { std.sys.Fs.exists(l.root)? } catch { e => fail io_err(e) }
+    if !exists {
+        return []
+    }
+    let opts = walk.Options.new([l.root.clone()])
+    opts.no_ignore = !l.respect_gitignore
+    opts.gitignore = if l.respect_gitignore {
+        walk.GitIgnorePolicy.Always
+    } else {
+        walk.GitIgnorePolicy.Never
+    }
+    // Sync non-ignored dotfiles (.env, .github/*, .gitignore) while always skipping .git/
+    opts.hidden = true
+    opts.enter_git = false
+
+    let w = walk.Walk.new(opts)
+    let entries: Vec<Entry> = []
+    loop {
+        let .Some(ent) = w.next() else { break }
+        if ent.kind != std.sys.FileKind.File { continue }
+        if ent.rel.is_empty() || ent.rel == "." { continue }
+        if has_internal_temp_segment(ent.rel) { continue }
+        if ent.rel == ".git" || ent.rel.starts_with(".git/") { continue }
+        let entry_opt: Option<Entry> = try {
+            Option.Some(hash_local_with_cache(l, ent.rel, ent.path, mut cache)?)
+        } catch {
+            SyncError.NotFound { .. } => Option.None
+            SyncError.Io { detail } => if l.skip_unreadable {
+                Option.None
+            } else {
+                fail SyncError.Io { detail: detail.clone() }
+            }
+            _ => ?
+        }
+        if move entry_opt is .Some(entry) {
+            entries.push(move entry)
+        }
+    }
+    // Never return a partial listing when directories could not be read (prevents --delete wipes)
+    let walk_errs = w.all_errors()
+    if walk_errs.len() > 0u64 {
+        fail SyncError.Io { detail: "directory walk error (${walk_errs.len()} unreadable path(s)): ${walk_errs[0]}" }
+    }
+    entries
+}
+
+pub fn LocalStore.list(l: LocalStore) -> Vec<Entry>
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { SyncError }
+{
+    match l.cache_dir {
+        .Some(dir) => {
+            let cache = StatCache.load_disk(dir, l.root)
+            let entries = LocalStore.list_cached(l, mut cache)?
+            StatCache.prune(mut cache, entries)
+            if cache.dirty {
+                StatCache.save_disk(cache, dir, l.root)
+            }
+            entries
+        }
+        .None => {
+            let cache = StatCache.new()
+            LocalStore.list_cached(l, mut cache)?
+        }
+    }
+}
+
+/// Updates the persisted StatCache for `l` after a batch of writes/deletes so the next
+/// `bsync run` immediately hits cache without re-reading newly written destination files.
+pub fn LocalStore.record_written_cache(
+    l: LocalStore,
+    written: Vec<Entry>,
+    deleted_keys: Vec<str>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(dir) = l.cache_dir else { return () }
+    if written.len() == 0u64 && deleted_keys.len() == 0u64 {
+        return ()
+    }
+    let cache = StatCache.load_disk(dir, l.root)
+    for dk in deleted_keys {
+        if cache.entries.remove(dk) is .Some(_) {
+            cache.dirty = true
+        }
+    }
+    for e in written {
+        if !is_valid_blake3_hex(e.hash) {
+            continue
+        }
+        let path_opt: Option<str> = try { Option.Some(LocalStore.confined_path(l, e.key)?) } catch {
+            SyncError.Transient { .. }
+            | SyncError.Auth { .. }
+            | SyncError.NotFound { .. }
+            | SyncError.ReadOnly
+            | SyncError.TooLarge { .. }
+            | SyncError.Io { .. } => Option.None
+        }
+        let .Some(path) = path_opt else { continue }
+        let st_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.lstat(path)?) } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        let .Some(st) = st_opt else { continue }
+        if st.kind == std.sys.FileKind.File && st.len == e.size && st.modified.ns != 0 && st.inode != 0u64 {
+            cache.entries.insert(e.key.clone(), CachedHash {
+                len: st.len,
+                mtime_ns: st.modified.ns,
+                ctime_ns: st.changed.ns,
+                dev: st.dev,
+                inode: st.inode,
+                inode_hi: st.inode_hi,
+                mode: st.mode,
+                hash: e.hash.clone(),
+            })
+            cache.dirty = true
+        }
+    }
+    if cache.dirty {
+        StatCache.save_disk(cache, dir, l.root)
+    }
+}
+
+pub fn LocalStore.stat_entry_cached(l: LocalStore, key: str, mut cache: StatCache) -> Option<Entry>
+    needs { std.sys.Fs }
+    fails { SyncError }
+{
+    let path = LocalStore.confined_path(l, key)?
+    let exists = try { std.sys.Fs.exists(path)? } catch { e => fail io_err(e) }
+    if !exists {
+        if cache.entries.remove(key) is .Some(_) {
+            cache.dirty = true
+        }
+        return Option.None
+    }
+    let st = try { std.sys.Fs.lstat(path)? } catch { e => fail io_err(e) }
+    if st.kind != std.sys.FileKind.File {
+        return Option.None
+    }
+    let entry = hash_local_with_cache(l, key, path, mut cache)?
+    Option.Some(move entry)
+}
+
+pub fn LocalStore.get(l: LocalStore, key: str) -> ByteStream
+    needs { std.sys.Fs }
+    fails { SyncError }
+{
+    let path = LocalStore.confined_path(l, key)?
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch {
+        e => if e.kind == std.sys.IoKind.NotFound {
+            fail SyncError.NotFound { key: key.clone() }
+        } else {
+            fail io_err(e)
+        }
+    }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch { e => fail io_err(e) }
+    let (mtime_ns, exec) = stat_meta(st)
+    ByteStream.with_meta(ByteStream.from_file(move fd, st.len), mtime_ns, exec)
+}
+
+fn write_stream_to_file(path: str, mut stream: ByteStream) -> (u64, str, Option<i64>, Option<bool>)
+    needs { std.sys.Fs, http.Client }
+    fails { SyncError }
+{
+    let create_mode: u32 = if stream.exec == Option.Some(true) { 493u32 } else { 420u32 }
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Truncate, create_mode)?
+    } catch {
+        e => fail io_err(e)
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let hasher = std.hash.Blake3.new()
+    let buf = std.bytes.Bytes.with_capacity(CHUNK_SIZE)
+    let total: u64 = 0u64
+    loop {
+        let n = ByteStream.read_chunk(mut stream, mut buf)?
+        if n == 0u64 { break }
+        let chunk = buf.view_of()
+        hasher.update(chunk)
+        try { std.sys.Fs.write_all(fd, chunk)? } catch { e => fail io_err(e) }
+        total = total + n
+    }
+
+    if stream.mtime_ns is .Some(ns) && ns != 0 {
+        let _ = try {
+            std.sys.Fs.set_times_fd(
+                fd,
+                std.sys.FileTime.Omit,
+                std.sys.FileTime.At { value: std.time.Timestamp { ns } },
+            )?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+
+    let (disk_mtime, disk_exec) = try {
+        stat_meta(std.sys.Fs.stat_fd(fd)?)
+    } catch {
+        std.sys.IoError { .. } => (stream.mtime_ns, stream.exec)
+    }
+    let out_mtime = match disk_mtime {
+        .Some(v) => Option.Some(v),
+        .None => stream.mtime_ns,
+    }
+    let out_exec = match disk_exec {
+        .Some(v) => Option.Some(v),
+        .None => stream.exec,
+    }
+
+    (total, hex_of_32(hasher.finish()), out_mtime, out_exec)
+}
+
+pub fn LocalStore.put(l: LocalStore, key: str, move src: ByteStream) -> Entry
+    needs { std.sys.Fs, http.Client }
+    fails { SyncError }
+{
+    let stream = move src
+    defer ByteStream.close(move stream)
+
+    // Ensure root exists before resolving
+    let root_exists = try { std.sys.Fs.exists(l.root)? } catch { e => fail io_err(e) }
+    if !root_exists {
+        try { std.sys.Fs.make_dir_all(l.root)? } catch { e => fail io_err(e) }
+    }
+
+    let target_path = LocalStore.confined_path(l, key)?
+    let parent = try { std.path.parent(target_path)? } catch {
+        std.NotFound { .. } => l.root.clone()
+    }
+    if !parent.is_empty() {
+        try { std.sys.Fs.make_dir_all(parent)? } catch { e => fail io_err(e) }
+    }
+
+    // If an empty directory sits at target_path (dir -> file replacement), remove it cleanly
+    let tgt_exists = try { std.sys.Fs.exists(target_path)? } catch { e => fail io_err(e) }
+    if tgt_exists {
+        let st = try { std.sys.Fs.lstat(target_path)? } catch { e => fail io_err(e) }
+        if st.kind == std.sys.FileKind.Dir {
+            try { std.sys.Fs.remove(target_path)? } catch { e => fail io_err(e) }
+        }
+    }
+
+    let (pid, nonce) = std.sys.Fs.temp_seed(key)
+    let key_hash = blake3_hex(std.bytes.of_str(key).view_of())
+    let key_tag = key_hash[0..16u64]
+    let tmp_name = ".bsync.tmp.${pid}.${nonce}.${key_tag}"
+    let tmp_path = std.path.join(parent, tmp_name)
+    let write_res: Option<(u64, str, Option<i64>, Option<bool>)> = try {
+        Option.Some(write_stream_to_file(tmp_path, mut stream)?)
+    } catch {
+        e => {
+            let _ = try { std.sys.Fs.remove(tmp_path)?; true } catch {
+                std.sys.IoError { .. } => false
+            }
+            fail e
+        }
+    }
+    let .Some((total, hash, mtime_ns, exec)) = write_res else {
+        fail SyncError.Io { detail: "unexpected empty write result" }
+    }
+    try { std.sys.Fs.rename(tmp_path, target_path)? } catch {
+        e => {
+            let _ = try { std.sys.Fs.remove(tmp_path)?; true } catch {
+                std.sys.IoError { .. } => false
+            }
+            fail io_err(e)
+        }
+    }
+    Entry { key: key.clone(), size: total, hash, mtime_ns, exec }
+}
+
+pub fn LocalStore.delete(l: LocalStore, key: str) -> ()
+    needs { std.sys.Fs }
+    fails { SyncError }
+{
+    let path = LocalStore.confined_path(l, key)?
+    let exists = try { std.sys.Fs.exists(path)? } catch { e => fail io_err(e) }
+    if !exists {
+        return ()
+    }
+    try { std.sys.Fs.remove(path)? } catch { e => fail io_err(e) }
+
+    // Prune now-empty parent directories up to root so dir <-> file replacement works cleanly
+    let canon_root = try { std.sys.Fs.resolve(l.root)? } catch {
+        std.sys.IoError { .. } => std.path.normalize(l.root)
+    }
+    let cur = path
+    loop {
+        let parent = try { std.path.parent(cur)? } catch { std.NotFound { .. } => break }
+        if parent == canon_root || parent.is_empty() || !parent.starts_with(canon_root) {
+            break
+        }
+        let pruned = try {
+            std.sys.Fs.remove(parent)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !pruned { break }
+        cur = parent
+    }
+}

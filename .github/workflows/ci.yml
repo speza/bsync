@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  linux:
+    name: Linux (x86_64, inotify, E2E, S3)
+    runs-on: ubuntu-latest
+    env:
+      BLOOD_VERSION: "0.0.25"
+      BLOOD_SHA256_X86_64: "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Install Clang, lld, and Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
+          tarball="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${tarball}" -o "/tmp/${tarball}"
+          echo "${BLOOD_SHA256_X86_64}  /tmp/${tarball}" | sha256sum -c -
+          mkdir -p "$HOME/.blood/bin" "$HOME/.blood/opt"
+          tar -xzf "/tmp/${tarball}" -C "$HOME/.blood/opt"
+          ln -sf "$HOME/.blood/opt/blood" "$HOME/.blood/bin/blood"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Fetch Blood packages and run full suite (check, lint, unit, E2E + inotify, live S3)
+        run: |
+          blood pkg fetch
+          make test-all
+
+      - name: Build release binary
+        run: make build-release && ls -lh .blood/bin/bsync-release
